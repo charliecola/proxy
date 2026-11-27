@@ -1,0 +1,12 @@
+{
+  "name": "xingchi-proxy-desktop",
+  "version": "2.1.0",
+  "private": true,
+  "dependencies": {
+    "http-proxy-agent": "9.1.0",
+    "https-proxy-agent": "9.1.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

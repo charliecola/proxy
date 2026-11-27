@@ -1,0 +1,34 @@
+name: Windows Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.17.0'
+          cache: npm
+      - name: Build clean portable application
+        shell: powershell
+        run: |
+          ./build.ps1 -Destination "$PWD/dist/Proxy.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          $version = [Diagnostics.FileVersionInfo]::GetVersionInfo("$PWD/dist/Proxy.exe").FileVersion
+          if ($version -ne ($env:GITHUB_REF_NAME.TrimStart('v') + '.0')) { throw 'Tag must match AppInfo.Version' }
+          $exe = [Reflection.Assembly]::LoadFile("$PWD/dist/Proxy.exe")
+          $payload = 0L
+          if ($null -ne [ProxyDesk.PortableFile]::Read("$PWD/dist/Proxy.exe", [ref]$payload)) { throw 'Public EXE contains private settings' }
+          $digest = (Get-FileHash dist/Proxy.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$PWD/dist/Proxy.exe.sha256", ($digest + '  Proxy.exe' + "`n"), [Text.UTF8Encoding]::new($false))
+      - name: Publish release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME dist/Proxy.exe dist/Proxy.exe.sha256 --repo $env:GITHUB_REPOSITORY --title "代理 $env:GITHUB_REF_NAME" --notes "Windows x64 单文件版本。首次使用请填写自己的中转配置；应用内可在关于中检查更新。" --verify-tag
+          if ($LASTEXITCODE -ne 0) { throw 'Release upload failed' }
