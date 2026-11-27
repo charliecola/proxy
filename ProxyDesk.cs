@@ -236,8 +236,9 @@ namespace ProxyDesk {
                     }
                     detail.Text = "正在准备内置运行环境…"; await bridge.StartAsync(); ready = true;
                     detail.Text = "配置已载入，点击启动代理即可使用"; ControlsState();
-                    if (autoStart) await ActionAsync(async () => { Profile value = CaptureProfile(); Save(); await bridge.Send("start", ToConfig(value)); });
-                    if (ready && (!autoStart || running)) UpdateInstaller.SignalReady(updateReadyEvent);
+                    bool started = !autoStart;
+                    if (autoStart) await ActionAsync(async () => { Profile value = CaptureProfile(); Save(); await bridge.Send("start", ToConfig(value)); started = true; });
+                    if (ready && started) UpdateInstaller.SignalReady(updateReadyEvent);
                     if (testStream && running) probeButton.PerformClick();
                 }
                 catch (Exception error) { ShowError(error); }
@@ -664,7 +665,7 @@ namespace ProxyDesk {
                     using (var bytes = new MemoryStream()) { input.CopyTo(bytes); return Assembly.Load(bytes.ToArray()); }
                 };
                 RunApp(testStream, updateReadyEvent);
-            } catch (Exception error) { MessageBox.Show(error.Message, "代理未能启动", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+            } catch (Exception error) { UpdateInstaller.RecordFailure(error); MessageBox.Show(error.Message, "代理未能启动", MessageBoxButtons.OK, MessageBoxIcon.Error); }
         }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         private static void RunApp(bool testStream, string updateReadyEvent) {

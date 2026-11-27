@@ -15,7 +15,7 @@ using System.Windows.Forms;
 
 namespace ProxyDesk {
     internal static class AppInfo {
-        internal const string Version = "2.1.0";
+        internal const string Version = "2.1.1";
         internal const string Repository = "charliecola/proxy";
         internal const string AssetName = "Proxy.exe";
         internal static string RepositoryUrl { get { return "https://github.com/" + Repository; } }
@@ -126,6 +126,12 @@ namespace ProxyDesk {
         public long parentStartedUtc { get; set; }
     }
     internal static class UpdateInstaller {
+        internal static void RecordFailure(Exception error) {
+            try {
+                string directory = Path.Combine(Store.Root, "updates"); Directory.CreateDirectory(directory);
+                File.WriteAllText(Path.Combine(directory, "last-error.log"), DateTime.Now.ToString("s") + "\r\n" + error.ToString(), new UTF8Encoding(false));
+            } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
         internal static void Start(string staged, GitHubRelease release) {
             var asset = UpdateService.Asset(release);
             var process = Process.GetCurrentProcess();
@@ -173,6 +179,7 @@ namespace ProxyDesk {
                     complete = true;
                 }
             } catch (Exception error) {
+                RecordFailure(error);
                 string message = error.Message;
                 if (replaced && !complete) {
                     try {
