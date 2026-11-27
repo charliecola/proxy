@@ -1,34 +1,87 @@
 name: Windows Release
+
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   release:
     runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v6
         with:
-          node-version: '22.17.0'
+          node-version: '22'
           cache: npm
-      - name: Build clean portable application
-        shell: powershell
+
+      - name: Check application version
+        id: version
         run: |
-          ./build.ps1 -Destination "$PWD/dist/Proxy.exe"
-          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-          $version = [Diagnostics.FileVersionInfo]::GetVersionInfo("$PWD/dist/Proxy.exe").FileVersion
-          if ($version -ne ($env:GITHUB_REF_NAME.TrimStart('v') + '.0')) { throw 'Tag must match AppInfo.Version' }
-          $exe = [Reflection.Assembly]::LoadFile("$PWD/dist/Proxy.exe")
-          $payload = 0L
-          if ($null -ne [ProxyDesk.PortableFile]::Read("$PWD/dist/Proxy.exe", [ref]$payload)) { throw 'Public EXE contains private settings' }
-          $digest = (Get-FileHash dist/Proxy.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          [IO.File]::WriteAllText("$PWD/dist/Proxy.exe.sha256", ($digest + '  Proxy.exe' + "`n"), [Text.UTF8Encoding]::new($false))
+          $proxyVersion = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $proxyTauriVersion = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $proxyCargoVersion = [regex]::Match((Get-Content src-tauri/Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
+          $proxyLock = Get-Content package-lock.json -Raw | ConvertFrom-Json -AsHashtable
+          if ($proxyVersion -ne $proxyTauriVersion -or $proxyVersion -ne $proxyCargoVersion -or $proxyVersion -ne $proxyLock['version'] -or $proxyVersion -ne $proxyLock['packages']['']['version']) {
+            throw 'Application version files do not match.'
+          }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$proxyVersion") {
+            throw 'Release tag does not match the application version.'
+          }
+          "version=$proxyVersion" >> $env:GITHUB_OUTPUT
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build portable application
+        run: |
+          npm run tauri -- build --ci --no-bundle -- --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path release-output -Force | Out-Null
+          Copy-Item -LiteralPath src-tauri/target/release/proxy-next.exe -Destination release-output/Proxy.exe
+          $proxyVersion = '${{ steps.version.outputs.version }}'
+          $proxyFileVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo("$PWD/release-output/Proxy.exe").FileVersion
+          if ($proxyFileVersion -ne $proxyVersion -and $proxyFileVersion -ne "$proxyVersion.0") {
+            throw 'Built executable version does not match the source version.'
+          }
+          $proxyDigest = (Get-FileHash release-output/Proxy.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$PWD/release-output/Proxy.exe.sha256", ($proxyDigest + '  Proxy.exe' + "`n"), [Text.UTF8Encoding]::new($false))
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Proxy-windows-x64-${{ steps.version.outputs.version }}
+          path: release-output/*
+          if-no-files-found: error
+
       - name: Publish release
-        shell: powershell
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME dist/Proxy.exe dist/Proxy.exe.sha256 --repo $env:GITHUB_REPOSITORY --title "代理 $env:GITHUB_REF_NAME" --notes "Windows x64 单文件版本。首次使用请填写自己的中转配置；应用内可在关于中检查更新。" --verify-tag
-          if ($LASTEXITCODE -ne 0) { throw 'Release upload failed' }
+          gh release create $env:GITHUB_REF_NAME release-output/Proxy.exe release-output/Proxy.exe.sha256 --repo $env:GITHUB_REPOSITORY --title "代理 $env:GITHUB_REF_NAME" --notes "Windows x64 单文件版本。使用 Rust + Tauri + Vue 重写，保留当前界面与功能；配置独立保存在本机 JSON。" --verify-tag --latest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

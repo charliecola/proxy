@@ -1,0 +1,25 @@
+export interface Profile {
+  id: string; name: string; baseUrl: string; apiKey: string; model: string;
+  protocol: 'responses' | 'chat'; reasoning: string; forceModel: boolean;
+  proxyUrl: string; models: string[];
+}
+export interface Settings {
+  schemaVersion: number; selectedId: string; port: number; lan: boolean;
+  theme: 'light' | 'dark'; profiles: Profile[];
+}
+export interface Status {
+  running: boolean; active: number; total: number; port: number;
+  local: string; lan: string[]; model: string; profileId: string;
+}
+export interface HeaderPreset { name: string; value: string }
+export interface RequestRewrite { profileId: string; path: string; target: string; headers: { name: string; before: string | null; after: string | null }[]; model: { before: unknown; after: unknown }; reasoning: { before: unknown; after: unknown }; converted: boolean }
+export interface LogEntry { id: number; time: string; level: string; message: string; detail: RequestRewrite | null }
+export interface Bootstrap { settings: Settings; settingsPath: string; status: Status; logs: LogEntry[]; version: string; headerPreset: HeaderPreset[] }
+export interface ProbeMetrics { firstMs: number; elapsedMs: number; chars: number }
+export interface UpdateInfo { available: boolean; message: string; version?: string; notes?: string }
+export type EngineEvent =
+  | { kind: 'log'; entry: LogEntry }
+  | { kind: 'status'; status: Status }
+  | { kind: 'metrics'; active: number; total: number }
+  | { kind: 'logsCleared' }
+  | { kind: 'probe'; id: string; phase: 'delta' | 'raw' | 'request' | 'complete' | 'error'; text?: string; metrics?: ProbeMetrics };
