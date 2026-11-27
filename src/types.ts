@@ -7,8 +7,16 @@ export interface Settings {
   schemaVersion: number; selectedId: string; port: number; lan: boolean;
   theme: 'light' | 'dark'; profiles: Profile[];
 }
-export interface Status {
-  running: boolean; active: number; total: number; port: number;
+export interface Connection {
+  id: number; client: string; method: string; path: string; profileName: string;
+  model: string | null; startedAt: number;
+  phase: 'receiving' | 'waiting' | 'streaming' | 'responding';
+}
+export interface RequestMetrics {
+  active: number; total: number; revision: number; connections: Connection[];
+}
+export interface Status extends RequestMetrics {
+  running: boolean; port: number;
   local: string; lan: string[]; model: string; profileId: string;
 }
 export interface HeaderPreset { name: string; value: string }
@@ -20,6 +28,6 @@ export interface UpdateInfo { available: boolean; message: string; version?: str
 export type EngineEvent =
   | { kind: 'log'; entry: LogEntry }
   | { kind: 'status'; status: Status }
-  | { kind: 'metrics'; active: number; total: number }
+  | ({ kind: 'metrics' } & RequestMetrics)
   | { kind: 'logsCleared' }
   | { kind: 'probe'; id: string; phase: 'delta' | 'raw' | 'request' | 'complete' | 'error'; text?: string; metrics?: ProbeMetrics };

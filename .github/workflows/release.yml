@@ -60,7 +60,7 @@ jobs:
 
       - name: Build portable application
         run: |
-          npm run tauri -- build --ci --no-bundle -- --locked
+          npm.cmd run tauri -- build --ci --no-bundle -- --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Path release-output -Force | Out-Null
           Copy-Item -LiteralPath src-tauri/target/release/proxy-next.exe -Destination release-output/Proxy.exe
@@ -83,5 +83,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME release-output/Proxy.exe release-output/Proxy.exe.sha256 --repo $env:GITHUB_REPOSITORY --title "代理 $env:GITHUB_REF_NAME" --notes "Windows x64 单文件版本。使用 Rust + Tauri + Vue 重写，保留当前界面与功能；配置独立保存在本机 JSON。" --verify-tag --latest
+          gh release create $env:GITHUB_REF_NAME release-output/Proxy.exe release-output/Proxy.exe.sha256 --repo $env:GITHUB_REPOSITORY --title "代理 $env:GITHUB_REF_NAME" --notes "新增活跃连接展开，显示来源、模型、状态和用时；启动时自动释放被占用的监听端口，并记录占用进程。Windows x64 单文件版本，更新保留本地 JSON 配置。" --verify-tag --latest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

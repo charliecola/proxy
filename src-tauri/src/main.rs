@@ -3,6 +3,8 @@
 mod config;
 mod convert;
 mod engine;
+#[cfg(windows)]
+mod port;
 mod update;
 
 use config::Settings;

@@ -3063,7 +3063,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-next"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-stream",
  "axum",
@@ -3085,6 +3085,7 @@ dependencies = [
  "tokio-util",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

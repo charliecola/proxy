@@ -4,7 +4,7 @@ use crate::{
 };
 use axum::{
     body::{to_bytes, Body, Bytes},
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -17,8 +17,9 @@ use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     convert::Infallible,
+    net::SocketAddr,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, RwLock,
@@ -64,11 +65,35 @@ pub struct Status {
     pub running: bool,
     pub active: u64,
     pub total: u64,
+    pub revision: u64,
+    pub connections: Vec<Connection>,
     pub port: u16,
     pub local: String,
     pub lan: Vec<String>,
     pub model: String,
     pub profile_id: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Connection {
+    id: u64,
+    client: String,
+    method: String,
+    path: String,
+    profile_name: String,
+    model: Option<String>,
+    started_at: i64,
+    phase: &'static str,
+    #[serde(skip)]
+    stream: bool,
+}
+
+#[derive(Default)]
+struct Requests {
+    total: u64,
+    revision: u64,
+    connections: BTreeMap<u64, Connection>,
 }
 
 #[derive(Clone)]
@@ -89,8 +114,7 @@ pub struct Engine {
     server: AsyncMutex<Option<Server>>,
     mutation: AsyncMutex<()>,
     running: AtomicBool,
-    active: AtomicU64,
-    total: AtomicU64,
+    requests: Mutex<Requests>,
     serial: AtomicU64,
     logs: Mutex<VecDeque<LogEntry>>,
     probes: Mutex<HashMap<String, String>>,
@@ -104,8 +128,7 @@ impl Engine {
             server: AsyncMutex::new(None),
             mutation: AsyncMutex::new(()),
             running: AtomicBool::new(false),
-            active: AtomicU64::new(0),
-            total: AtomicU64::new(0),
+            requests: Mutex::new(Requests::default()),
             serial: AtomicU64::new(0),
             logs: Mutex::new(VecDeque::new()),
             probes: Mutex::new(HashMap::new()),
@@ -150,10 +173,13 @@ impl Engine {
         } else {
             vec![]
         };
+        let requests = self.requests.lock().unwrap();
         Status {
             running: self.running.load(Ordering::Relaxed),
-            active: self.active.load(Ordering::Relaxed),
-            total: self.total.load(Ordering::Relaxed),
+            active: requests.connections.len() as u64,
+            total: requests.total,
+            revision: requests.revision,
+            connections: requests.connections.values().cloned().collect(),
             port,
             local: format!("http://127.0.0.1:{port}/v1"),
             lan,
@@ -169,6 +195,21 @@ impl Engine {
     }
     fn emit_status(&self) {
         self.emit(json!({"kind":"status","status":self.status()}));
+    }
+    fn emit_metrics(&self, requests: &Requests) {
+        self.emit(json!({
+            "kind": "metrics", "revision": requests.revision,
+            "active": requests.connections.len(), "total": requests.total,
+            "connections": requests.connections.values().collect::<Vec<_>>()
+        }));
+    }
+    fn update_connection(&self, id: u64, update: impl FnOnce(&mut Connection)) {
+        let mut requests = self.requests.lock().unwrap();
+        if let Some(connection) = requests.connections.get_mut(&id) {
+            update(connection);
+            requests.revision += 1;
+            self.emit_metrics(&requests);
+        }
     }
     pub async fn start(self: &Arc<Self>, settings: &Settings) -> Result<Status, String> {
         let _guard = self.mutation.lock().await;
@@ -193,7 +234,7 @@ impl Engine {
             self.emit_status();
             return Ok(self.status());
         }
-        if self.active.load(Ordering::Relaxed) > 0 {
+        if !self.requests.lock().unwrap().connections.is_empty() {
             return Err("仍有请求正在回答，请结束后再更换监听地址。".into());
         }
         let address = format!(
@@ -212,7 +253,10 @@ impl Engine {
             self.running.store(false, Ordering::Relaxed);
             *self.live.write().unwrap() = None;
         }
-        let listener = match TcpListener::bind(&address).await {
+        let listener = match self
+            .bind_listener(&address, settings.port, settings.lan)
+            .await
+        {
             Ok(listener) => listener,
             Err(error) => {
                 if rebind {
@@ -230,7 +274,7 @@ impl Engine {
                     }
                     self.emit_status();
                 }
-                return Err(format!("监听 {address} 失败：{error}"));
+                return Err(error);
             }
         };
         if let Some(previous) = self.server.lock().await.take() {
@@ -250,6 +294,54 @@ impl Engine {
         self.emit_status();
         Ok(self.status())
     }
+    async fn bind_listener(
+        self: &Arc<Self>,
+        address: &str,
+        port: u16,
+        lan: bool,
+    ) -> Result<TcpListener, String> {
+        let error = match TcpListener::bind(address).await {
+            Ok(listener) => return Ok(listener),
+            Err(error) => error,
+        };
+        #[cfg(windows)]
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+        ) {
+            let engine = self.clone();
+            let released = tokio::task::spawn_blocking(move || {
+                crate::port::release(port, lan, |message| engine.log("info", message, None))
+            })
+            .await
+            .map_err(|error| format!("释放端口 {port} 失败：{error}"))?
+            .map_err(|error| format!("监听 {address} 失败：{error}"))?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match TcpListener::bind(address).await {
+                    Ok(listener) => return Ok(listener),
+                    Err(error) => {
+                        if Instant::now() >= deadline
+                            || !matches!(
+                                error.kind(),
+                                std::io::ErrorKind::AddrInUse
+                                    | std::io::ErrorKind::PermissionDenied
+                            )
+                        {
+                            let reason = if released == 0 {
+                                "未找到可释放的监听进程，端口可能被系统保留"
+                            } else {
+                                "占用进程已结束，但端口仍不可用"
+                            };
+                            return Err(format!("监听 {address} 失败：{reason}。{error}"));
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        Err(format!("监听 {address} 失败：{error}"))
+    }
     async fn launch(self: &Arc<Self>, listener: TcpListener, live: Live) {
         let cancel = live.cancel.clone();
         *self.live.write().unwrap() = Some(live);
@@ -257,9 +349,12 @@ impl Engine {
         let shutdown = cancel.clone();
         let engine = self.clone();
         let task = tokio::spawn(async move {
-            if let Err(error) = axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown.cancelled_owned())
-                .await
+            if let Err(error) = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
             {
                 engine.log("error", format!("监听服务异常：{error}"), None);
                 engine.running.store(false, Ordering::Relaxed);
@@ -503,21 +598,54 @@ struct ActiveRequest {
     began: Instant,
 }
 impl ActiveRequest {
-    fn new(engine: Arc<Engine>) -> Self {
-        let id = engine.total.fetch_add(1, Ordering::Relaxed) + 1;
-        engine.active.fetch_add(1, Ordering::Relaxed);
-        engine.emit_status();
-        Self {
-            engine,
-            id,
-            began: Instant::now(),
-        }
+    fn new(
+        engine: Arc<Engine>,
+        peer: SocketAddr,
+        method: &Method,
+        path: &str,
+        profile: &Profile,
+    ) -> Self {
+        let began = Instant::now();
+        let id = {
+            let mut requests = engine.requests.lock().unwrap();
+            requests.total += 1;
+            let id = requests.total;
+            requests.connections.insert(
+                id,
+                Connection {
+                    id,
+                    client: peer.to_string(),
+                    method: method.to_string(),
+                    path: path.into(),
+                    profile_name: profile.name.clone(),
+                    model: None,
+                    started_at: chrono::Utc::now().timestamp_millis(),
+                    phase: "receiving",
+                    stream: false,
+                },
+            );
+            requests.revision += 1;
+            engine.emit_metrics(&requests);
+            id
+        };
+        Self { engine, id, began }
+    }
+    fn waiting(&self, model: Option<&str>, stream: bool) {
+        self.engine.update_connection(self.id, |connection| {
+            connection.model = model.map(str::to_owned);
+            connection.stream = stream;
+            connection.phase = "waiting";
+        });
     }
 }
 impl Drop for ActiveRequest {
     fn drop(&mut self) {
-        self.engine.active.fetch_sub(1, Ordering::Relaxed);
-        self.engine.emit(json!({"kind":"metrics","active":self.engine.active.load(Ordering::Relaxed),"total":self.engine.total.load(Ordering::Relaxed)}));
+        {
+            let mut requests = self.engine.requests.lock().unwrap();
+            requests.connections.remove(&self.id);
+            requests.revision += 1;
+            self.engine.emit_metrics(&requests);
+        }
         self.engine.log(
             "info",
             format!(
@@ -538,14 +666,22 @@ fn error_response(status: u16, message: impl Into<String>) -> Response {
         .into_response()
 }
 
-async fn relay(State(engine): State<Arc<Engine>>, request: Request) -> Response {
-    match relay_inner(engine, request).await {
+async fn relay(
+    State(engine): State<Arc<Engine>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Response {
+    match relay_inner(engine, peer, request).await {
         Ok(response) => response,
         Err((status, error)) => error_response(status, error),
     }
 }
 
-async fn relay_inner(engine: Arc<Engine>, request: Request) -> Result<Response, (u16, String)> {
+async fn relay_inner(
+    engine: Arc<Engine>,
+    peer: SocketAddr,
+    request: Request,
+) -> Result<Response, (u16, String)> {
     let live = engine
         .live
         .read()
@@ -570,7 +706,7 @@ async fn relay_inner(engine: Arc<Engine>, request: Request) -> Result<Response, 
             "当前上游使用 Chat Completions，请调用 /v1/chat/completions。".into(),
         ));
     }
-    let guard = ActiveRequest::new(engine.clone());
+    let guard = ActiveRequest::new(engine.clone(), peer, &expected, &path, &live.profile);
     let (parts, body) = request.into_parts();
     let probe = parts
         .headers
@@ -657,6 +793,10 @@ async fn relay_inner(engine: Arc<Engine>, request: Request) -> Result<Response, 
     if !payload.is_null() {
         outgoing = outgoing.body(payload.to_string());
     }
+    guard.waiting(
+        payload["model"].as_str(),
+        payload["stream"] == true && (!converted || stream),
+    );
     if converted && stream {
         return Ok(converted_stream(
             outgoing,
@@ -690,7 +830,7 @@ async fn relay_inner(engine: Arc<Engine>, request: Request) -> Result<Response, 
     );
     emit_response_headers(&engine, &probe, status.as_u16(), &response_headers);
     if converted && status.is_success() {
-        let events = raw_stream(response, engine.clone(), probe.clone()).eventsource();
+        let events = raw_stream(response, engine.clone(), probe.clone(), guard.id).eventsource();
         futures_util::pin_mut!(events);
         let mut completed = None;
         loop {
@@ -720,7 +860,7 @@ async fn relay_inner(engine: Arc<Engine>, request: Request) -> Result<Response, 
             builder = builder.header(name, value);
         }
     }
-    let source = raw_stream(response, engine, probe);
+    let source = raw_stream(response, engine, probe, guard.id);
     let stream = async_stream::stream! {
         let _guard = guard; futures_util::pin_mut!(source);
         loop {
@@ -751,12 +891,12 @@ fn converted_stream(
         let status = response.status(); emit_response_headers(&engine,&probe,status.as_u16(),response.headers());
         engine.log(if status.is_success(){"success"}else{"error"},format!("#{} 上游 HTTP {}",_guard.id,status.as_u16()),None);
         if !status.is_success() {
-            let source = raw_stream(response,engine.clone(),probe.clone()); futures_util::pin_mut!(source);
+            let source = raw_stream(response,engine.clone(),probe.clone(),_guard.id); futures_util::pin_mut!(source);
             let mut bytes = Vec::new();
             while let Some(chunk) = source.next().await { if let Ok(chunk)=chunk { if bytes.len()+chunk.len()>65536 {break;} bytes.extend_from_slice(&chunk); } else {break;} }
             yield Ok(sse_error(&upstream_error(status.as_u16(),&bytes))); return;
         }
-        let source = raw_stream(response,engine.clone(),probe).eventsource(); futures_util::pin_mut!(source);
+        let source = raw_stream(response,engine.clone(),probe,_guard.id).eventsource(); futures_util::pin_mut!(source);
         let mut converter = convert::ChatStream::new(&model,include_usage);
         loop {
             let next = tokio::select! { _ = live.cancel.cancelled() => { yield Ok(sse_error("代理已停止。")); return; }, next = source.next() => next };
@@ -806,11 +946,20 @@ fn raw_stream(
     response: reqwest::Response,
     engine: Arc<Engine>,
     probe: Option<String>,
+    request_id: u64,
 ) -> impl Stream<Item = Result<Bytes, reqwest::Error>> + Send {
     async_stream::stream! {
+        let success = response.status().is_success();
         let source = response.bytes_stream(); futures_util::pin_mut!(source);
+        let mut received = false;
         let mut captured = 0usize; let mut pending = Vec::new(); let mut truncated = false;
         while let Some(item) = source.next().await {
+            if !received && item.as_ref().is_ok_and(|bytes| !bytes.is_empty()) {
+                received = true;
+                engine.update_connection(request_id, |connection| {
+                    connection.phase = if success && connection.stream { "streaming" } else { "responding" };
+                });
+            }
             if let (Some(id), Ok(bytes)) = (&probe,&item) {
                 if !truncated {
                     let keep = bytes.len().min((1024usize*1024).saturating_sub(captured)); captured+=keep; pending.extend_from_slice(&bytes[..keep]);

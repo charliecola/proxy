@@ -4,7 +4,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { openPath, openUrl } from '@tauri-apps/plugin-opener'
-import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Check, CheckCheck, ChevronRight, CircleHelp, Copy, ExternalLink, FolderOpen, Globe, Info, Link2, LoaderCircle, Maximize2, Minus, Moon, Network, Play, Plus, Radio, RefreshCw, Save, Settings2, ShieldCheck, SlidersHorizontal, Square, Sun, Terminal, Trash2, X, MessageSquareText } from '@lucide/vue'
+import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Check, CheckCheck, ChevronDown, ChevronRight, CircleHelp, Copy, ExternalLink, FolderOpen, Globe, Info, Link2, LoaderCircle, Maximize2, Minus, Moon, Network, Play, Plus, Radio, RefreshCw, Save, Settings2, ShieldCheck, SlidersHorizontal, Square, Sun, Terminal, Trash2, X, MessageSquareText } from '@lucide/vue'
 import BrandMark from '@/components/BrandMark.vue'
 import StartupScreen from '@/components/StartupScreen.vue'
 import { Button } from '@/components/ui/button'
@@ -21,10 +21,13 @@ import type { Bootstrap, EngineEvent, HeaderPreset, LogEntry, ProbeMetrics, Prof
 const settings = ref<Settings | null>(null)
 const DEFAULT_PORT = 18765
 const LOG_LIMIT = 600
-const status = ref<Status>({ running: false, active: 0, total: 0, port: DEFAULT_PORT, local: '', lan: [], model: '', profileId: '' })
+const status = ref<Status>({ running: false, active: 0, total: 0, revision: 0, connections: [], port: DEFAULT_PORT, local: '', lan: [], model: '', profileId: '' })
+const connectionsOpen = ref(false)
+const connectionNow = ref(Date.now())
+const connectionPhases = { receiving: '接收请求', waiting: '等待上游', streaming: '流式返回', responding: '接收响应' }
 const logs = ref<LogEntry[]>([])
 const settingsPath = ref('')
-const version = ref('1.0.0')
+const version = ref('1.0.1')
 const savedStamp = ref('')
 const booted = ref(false)
 const introDone = ref(false)
@@ -86,14 +89,14 @@ async function save() {
 async function apply() {
   await run('apply', async () => {
     if (!settings.value) return
-    status.value = await invoke<Status>('apply_settings', { settings: plain(settings.value) })
+    updateStatus(await invoke<Status>('apply_settings', { settings: plain(settings.value) }))
     savedStamp.value = stamp()
     notify('配置已保存并应用。')
   })
 }
 async function toggle() {
   if (status.value.running) {
-    await run('toggle', async () => { status.value = await invoke<Status>('stop_proxy'); notify('代理已停止。') })
+    await run('toggle', async () => { updateStatus(await invoke<Status>('stop_proxy')); notify('代理已停止。') })
   } else { await apply() }
 }
 function changePort(value: unknown) { if (settings.value) settings.value.port = Number(value) }
@@ -141,9 +144,22 @@ async function startTest() {
     test.value.metrics = metrics; test.value.state = 'done'
   } catch (error) { test.value.error = errorText(error); test.value.state = 'error' }
 }
+function updateStatus(next: Status) {
+  const { active, total, revision, connections } = status.value
+  status.value = next.revision < revision ? { ...next, active, total, revision, connections } : next
+}
+function connectionDuration(startedAt: number) {
+  const seconds = Math.floor(Math.max(0, connectionNow.value - startedAt) / 1000)
+  const minutes = Math.floor(seconds / 60)
+  return (minutes >= 60 ? Math.floor(minutes / 60) + ':' : '') + String(minutes % 60).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0')
+}
 function receive(event: EngineEvent) {
-  if (event.kind === 'status') status.value = event.status
-  else if (event.kind === 'metrics') { status.value.active = event.active; status.value.total = event.total }
+  if (event.kind === 'status') updateStatus(event.status)
+  else if (event.kind === 'metrics') {
+    if (event.revision < status.value.revision) return
+    const { kind, ...metrics } = event
+    Object.assign(status.value, metrics)
+  }
   else if (event.kind === 'log') { logs.value.push(event.entry); if (logs.value.length > LOG_LIMIT) logs.value.splice(0, logs.value.length - LOG_LIMIT) }
   else if (event.kind === 'logsCleared') logs.value = []
   else if (event.kind === 'probe' && event.id === test.value.id) {
@@ -192,12 +208,18 @@ onMounted(async () => {
     const result = await invoke<Bootstrap>('bootstrap')
     settings.value = result.settings; settingsPath.value = result.settingsPath; version.value = result.version
     headerPreset.value = result.headerPreset
-    status.value = result.status; logs.value = result.logs; theme.value = result.settings.theme
+    updateStatus(result.status); logs.value = result.logs; theme.value = result.settings.theme
     document.documentElement.classList.toggle('dark', theme.value === 'dark')
     savedStamp.value = stamp(); booted.value = true
   } catch (error) { startupError.value = errorText(error) }
 })
 watch(() => logs.value.at(-1)?.id, async () => { const element = logViewport.value; if (!element) return; const nearEnd = element.scrollHeight - element.scrollTop - element.clientHeight < 100; if (nearEnd) { await nextTick(); element.scrollTop = element.scrollHeight } })
+watch(() => connectionsOpen.value && page.value === 'console' && status.value.active > 0, (enabled, _, onCleanup) => {
+  if (!enabled) return
+  connectionNow.value = Date.now()
+  const timer = window.setInterval(() => { connectionNow.value = Date.now() }, 1000)
+  onCleanup(() => window.clearInterval(timer))
+})
 onBeforeUnmount(() => unlisten?.())
 </script>
 
@@ -243,8 +265,27 @@ onBeforeUnmount(() => unlisten?.())
             <div class="connection-summary">
             <div class="connection-symbol"><Radio v-if="status.running"/><Network v-else/></div>
             <div class="connection-heading"><div class="connection-title">{{ status.running ? '代理正在运行' : '代理未启动' }}<span class="status-pill" :class="{ connected: status.running }"><i/>{{ status.running ? '运行中' : '未启动' }}</span></div></div>
-            <div class="connection-stats"><div><strong>{{ status.active }}</strong><span>活跃连接</span></div><div><strong>{{ status.total }}</strong><span>累计请求</span></div></div>
+            <div class="connection-stats"><Button variant="ghost" class="connection-toggle" :class="{ expanded: connectionsOpen }" :aria-expanded="connectionsOpen" aria-controls="active-connections" @click="connectionsOpen = !connectionsOpen"><strong>{{ status.active }}</strong><span>活跃连接<ChevronDown/></span></Button><div><strong>{{ status.total }}</strong><span>累计请求</span></div></div>
             </div>
+            <Transition name="connections">
+              <div v-if="connectionsOpen" id="active-connections" class="connections-panel" role="region" aria-label="活跃连接">
+                <div class="connections-clip"><div class="connections-body">
+                  <div v-if="!status.connections.length" class="connections-empty"><Network/><span>暂无活跃连接</span></div>
+                  <div v-else class="connections-scroll">
+                    <table class="connections-table">
+                      <thead><tr><th>请求</th><th>来源 IP / 端口</th><th>中转 / 模型</th><th>状态</th><th>用时</th></tr></thead>
+                      <tbody><tr v-for="connection in status.connections" :key="connection.id">
+                        <td><div class="connection-request"><span>#{{ connection.id }}</span><span>{{ connection.method }}</span></div><code :title="connection.path">{{ connection.path }}</code></td>
+                        <td><code :title="connection.client">{{ connection.client }}</code></td>
+                        <td><span class="connection-profile" :title="connection.profileName">{{ connection.profileName }}</span><code :title="connection.model ?? ''">{{ connection.model ?? '—' }}</code></td>
+                        <td><span class="connection-phase" :class="connection.phase"><i/>{{ connectionPhases[connection.phase] }}</span></td>
+                        <td class="connection-duration">{{ connectionDuration(connection.startedAt) }}</td>
+                      </tr></tbody>
+                    </table>
+                  </div>
+                </div></div>
+              </div>
+            </Transition>
             <div class="control-toolbar">
               <div class="primary-actions">
                 <Button class="launch-button" :class="{ 'stop-button': status.running }" :disabled="editorDisabled" @click="toggle"><LoaderCircle v-if="changing" class="spin"/><Square v-else-if="status.running" class="stop-symbol"/><Play v-else class="play-symbol"/>{{ changing ? '处理中' : status.running ? '停止代理' : '启动代理' }}</Button>
