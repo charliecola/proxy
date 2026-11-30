@@ -48,6 +48,10 @@ pub struct Settings {
     pub port: u16,
     pub lan: bool,
     pub theme: String,
+    #[serde(default)]
+    pub launch_on_login: bool,
+    #[serde(default)]
+    pub auto_start_proxy: bool,
     pub profiles: Vec<Profile>,
 }
 
@@ -60,6 +64,8 @@ impl Default for Settings {
             port: DEFAULT_PORT,
             lan: true,
             theme: "light".into(),
+            launch_on_login: false,
+            auto_start_proxy: false,
             profiles: vec![profile],
         }
     }
@@ -263,6 +269,8 @@ fn legacy_settings() -> Result<Option<Settings>, String> {
         } else {
             "light".into()
         },
+        launch_on_login: false,
+        auto_start_proxy: false,
         profiles,
     };
     settings.validate()?;

@@ -1,8 +1,37 @@
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs, path::PathBuf, process::Command, time::Duration};
+use std::{
+    fs,
+    path::PathBuf,
+    process::Command,
+    time::{Duration, Instant},
+};
+use tauri::ipc::Channel;
 
 const REPOSITORY: &str = "charliecola/proxy";
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdatePhase {
+    Preparing,
+    Downloading,
+    Verifying,
+    Installing,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgress {
+    pub phase: UpdatePhase,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+}
+
+pub struct DownloadedUpdate {
+    pub path: PathBuf,
+    pub size: u64,
+}
 
 pub async fn check() -> Result<Value, String> {
     let client = reqwest::Client::builder()
@@ -35,8 +64,17 @@ pub async fn check() -> Result<Value, String> {
     )
 }
 
-pub async fn download() -> Result<PathBuf, String> {
+pub async fn download(on_progress: &Channel<UpdateProgress>) -> Result<DownloadedUpdate, String> {
+    let progress = |phase, downloaded_bytes, total_bytes| {
+        let _ = on_progress.send(UpdateProgress {
+            phase,
+            downloaded_bytes,
+            total_bytes,
+        });
+    };
+    progress(UpdatePhase::Preparing, 0, None);
     let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
         .user_agent(concat!("ProxyDesktop/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -45,6 +83,7 @@ pub async fn download() -> Result<PathBuf, String> {
         .get(format!(
             "https://api.github.com/repos/{REPOSITORY}/releases/latest"
         ))
+        .timeout(Duration::from_secs(25))
         .send()
         .await
         .map_err(|_| "读取更新失败。")?
@@ -78,6 +117,7 @@ pub async fn download() -> Result<PathBuf, String> {
     let checksum_url = allowed_url(checksum)?;
     let expected = client
         .get(checksum_url)
+        .timeout(Duration::from_secs(25))
         .send()
         .await
         .map_err(|_| "下载校验文件失败。")?
@@ -90,6 +130,8 @@ pub async fn download() -> Result<PathBuf, String> {
     if expected.len() != 64 || !expected.bytes().all(|x| x.is_ascii_hexdigit()) {
         return Err("SHA-256 校验值无效。".into());
     }
+    let asset_size = asset["size"].as_u64().filter(|size| *size > 0);
+    progress(UpdatePhase::Downloading, 0, asset_size);
     let response = client
         .get(asset_url)
         .send()
@@ -97,22 +139,35 @@ pub async fn download() -> Result<PathBuf, String> {
         .map_err(|_| "下载更新失败。")?
         .error_for_status()
         .map_err(|_| "更新文件不可用。")?;
-    if response
+    let total_bytes = response
         .content_length()
-        .is_some_and(|x| x > 256 * 1024 * 1024)
-    {
+        .filter(|size| *size > 0)
+        .or(asset_size);
+    if total_bytes.is_some_and(|size| size > 256 * 1024 * 1024) {
         return Err("更新文件超过 256 MiB。".into());
     }
+    progress(UpdatePhase::Downloading, 0, total_bytes);
     use futures_util::StreamExt;
     let mut source = response.bytes_stream();
     let mut bytes = Vec::new();
+    let mut last_progress = Instant::now();
     while let Some(chunk) = source.next().await {
         let chunk = chunk.map_err(|_| "更新下载中断。")?;
         if bytes.len() + chunk.len() > 256 * 1024 * 1024 {
             return Err("更新文件超过 256 MiB。".into());
         }
         bytes.extend_from_slice(&chunk);
+        if last_progress.elapsed() >= Duration::from_millis(100) {
+            progress(UpdatePhase::Downloading, bytes.len() as u64, total_bytes);
+            last_progress = Instant::now();
+        }
     }
+    let size = bytes.len() as u64;
+    progress(UpdatePhase::Downloading, size, total_bytes);
+    if total_bytes.is_some_and(|total| size != total) {
+        return Err("更新文件下载不完整，请重试。".into());
+    }
+    progress(UpdatePhase::Verifying, size, Some(size));
     if !bytes.starts_with(b"MZ")
         || hex::encode(Sha256::digest(&bytes)) != expected.to_ascii_lowercase()
     {
@@ -122,7 +177,10 @@ pub async fn download() -> Result<PathBuf, String> {
     fs::create_dir_all(&directory).map_err(|_| "创建更新目录失败。")?;
     let executable = directory.join("Proxy.exe");
     fs::write(&executable, bytes).map_err(|_| "保存更新失败。")?;
-    Ok(executable)
+    Ok(DownloadedUpdate {
+        path: executable,
+        size,
+    })
 }
 
 fn allowed_url(asset: &Value) -> Result<String, String> {

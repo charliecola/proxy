@@ -1,6 +1,6 @@
 [package]
 name = "proxy-next"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "代理 · AI API desktop gateway"
 
@@ -27,6 +27,8 @@ sha2 = "0.10"
 hex = "0.4"
 url = "2"
 semver = "1"
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Threading"] }

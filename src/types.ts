@@ -5,7 +5,7 @@ export interface Profile {
 }
 export interface Settings {
   schemaVersion: number; selectedId: string; port: number; lan: boolean;
-  theme: 'light' | 'dark'; profiles: Profile[];
+  theme: 'light' | 'dark'; launchOnLogin: boolean; autoStartProxy: boolean; profiles: Profile[];
 }
 export interface Connection {
   id: number; client: string; method: string; path: string; profileName: string;
@@ -25,6 +25,10 @@ export interface LogEntry { id: number; time: string; level: string; message: st
 export interface Bootstrap { settings: Settings; settingsPath: string; status: Status; logs: LogEntry[]; version: string; headerPreset: HeaderPreset[] }
 export interface ProbeMetrics { firstMs: number; elapsedMs: number; chars: number }
 export interface UpdateInfo { available: boolean; message: string; version?: string; notes?: string }
+export interface UpdateProgress {
+  phase: 'preparing' | 'downloading' | 'verifying' | 'installing';
+  downloadedBytes: number; totalBytes: number | null;
+}
 export type EngineEvent =
   | { kind: 'log'; entry: LogEntry }
   | { kind: 'status'; status: Status }

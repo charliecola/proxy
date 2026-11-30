@@ -83,5 +83,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME release-output/Proxy.exe release-output/Proxy.exe.sha256 --repo $env:GITHUB_REPOSITORY --title "代理 $env:GITHUB_REF_NAME" --notes "新增活跃连接展开，显示来源、模型、状态和用时；启动时自动释放被占用的监听端口，并记录占用进程。Windows x64 单文件版本，更新保留本地 JSON 配置。" --verify-tag --latest
+          gh release create $env:GITHUB_REF_NAME release-output/Proxy.exe release-output/Proxy.exe.sha256 --repo $env:GITHUB_REPOSITORY --title "代理 $env:GITHUB_REF_NAME" --notes "新增开机启动和启动软件时自动开启代理两个独立开关，保存后生效；重复打开时唤起已有窗口；修复更新重复点击问题，新增下载进度、文件校验和安装状态。Windows x64 单文件版本，更新保留本地 JSON 配置。" --verify-tag --latest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { invoke, isTauri } from '@tauri-apps/api/core'
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { openPath, openUrl } from '@tauri-apps/plugin-opener'
+import { ProgressIndicator, ProgressRoot } from 'reka-ui'
 import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Check, CheckCheck, ChevronDown, ChevronRight, CircleHelp, Copy, ExternalLink, FolderOpen, Globe, Info, Link2, LoaderCircle, Maximize2, Minus, Moon, Network, Play, Plus, Radio, RefreshCw, Save, Settings2, ShieldCheck, SlidersHorizontal, Square, Sun, Terminal, Trash2, X, MessageSquareText } from '@lucide/vue'
 import BrandMark from '@/components/BrandMark.vue'
 import StartupScreen from '@/components/StartupScreen.vue'
@@ -16,7 +17,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
-import type { Bootstrap, EngineEvent, HeaderPreset, LogEntry, ProbeMetrics, Profile, Settings, Status, UpdateInfo } from '@/types'
+import type { Bootstrap, EngineEvent, HeaderPreset, LogEntry, ProbeMetrics, Profile, Settings, Status, UpdateInfo, UpdateProgress } from '@/types'
 
 const settings = ref<Settings | null>(null)
 const DEFAULT_PORT = 18765
@@ -27,7 +28,7 @@ const connectionNow = ref(Date.now())
 const connectionPhases = { receiving: '接收请求', waiting: '等待上游', streaming: '流式返回', responding: '接收响应' }
 const logs = ref<LogEntry[]>([])
 const settingsPath = ref('')
-const version = ref('1.0.1')
+const version = ref('1.0.2')
 const savedStamp = ref('')
 const booted = ref(false)
 const introDone = ref(false)
@@ -47,6 +48,14 @@ const ip = ref('')
 const ipMode = ref('')
 const copied = ref('')
 const updateInfo = ref<UpdateInfo | null>(null)
+const updateProgress = ref<UpdateProgress | null>(null)
+const updateError = ref('')
+const updatePhases = { preparing: '准备下载', downloading: '正在下载', verifying: '校验文件', installing: '安装并重启' }
+const updatePercent = computed(() => {
+  const progress = updateProgress.value
+  return progress?.totalBytes ? Math.min(100, Math.floor(progress.downloadedBytes / progress.totalBytes * 100)) : null
+})
+const updateStage = computed(() => updateError.value ? '更新失败' : updateProgress.value ? updatePhases[updateProgress.value.phase] : '')
 const testOpen = ref(false)
 const testTab = ref('answer')
 const test = ref({ id: '', prompt: '上海今天天气怎么样？如果你无法查询实时天气，请直接说明，不要编造天气数据。', answer: '', raw: '', request: '', state: 'idle' as 'idle' | 'running' | 'done' | 'error', error: '', metrics: null as ProbeMetrics | null })
@@ -55,6 +64,8 @@ const profile = computed(() => settings.value?.profiles.find(p => p.id === setti
 const changing = computed(() => busy.value.has('apply') || busy.value.has('toggle'))
 function stamp() { return settings.value ? JSON.stringify({ ...settings.value, theme: undefined }) : '' }
 const dirty = computed(() => booted.value && stamp() !== savedStamp.value)
+const launchOnLogin = computed({ get: () => settings.value?.launchOnLogin ?? false, set: (value: boolean) => { if (settings.value) settings.value.launchOnLogin = value } })
+const autoStartProxy = computed({ get: () => settings.value?.autoStartProxy ?? false, set: (value: boolean) => { if (settings.value) settings.value.autoStartProxy = value } })
 const forceReasoning = computed({ get: () => profile.value?.reasoning !== 'follow', set: (value: boolean) => { if (profile.value) profile.value.reasoning = value ? 'high' : 'follow' } })
 const reasoningValue = computed({ get: () => profile.value?.reasoning === 'follow' ? 'high' : profile.value?.reasoning ?? 'high', set: (value: string) => { if (profile.value) profile.value.reasoning = value } })
 const connectionMode = computed({ get: () => profile.value?.proxyUrl ? 'proxy' : 'direct', set: (value: string) => { if (profile.value) profile.value.proxyUrl = value === 'proxy' ? 'http://127.0.0.1:7890' : ''; ip.value = '' } })
@@ -194,8 +205,26 @@ async function windowAction(action: 'minimize' | 'maximize' | 'close') {
 function dragWindow(event: MouseEvent) {
   if (event.button === 0 && isTauri() && !(event.target as HTMLElement).closest('button')) void getCurrentWindow().startDragging()
 }
-async function checkUpdate() { await run('update', async () => { updateInfo.value = await invoke<UpdateInfo>('check_update') }) }
-async function installUpdate() { await run('install', async () => { await invoke('install_update') }) }
+async function checkUpdate() {
+  await run('update', async () => {
+    updateError.value = ''; updateProgress.value = null
+    updateInfo.value = await invoke<UpdateInfo>('check_update')
+  })
+}
+async function installUpdate() {
+  if (status.value.active > 0) return
+  await run('install', async () => {
+    updateError.value = ''
+    updateProgress.value = { phase: 'preparing', downloadedBytes: 0, totalBytes: null }
+    const onProgress = new Channel<UpdateProgress>(progress => { updateProgress.value = progress })
+    try { await invoke('install_update', { onProgress }) }
+    catch (error) { updateError.value = errorText(error); throw error }
+  })
+}
+function downloadSize(bytes: number) {
+  if (bytes < 1024) return bytes + ' B'
+  return bytes < 1024 * 1024 ? (bytes / 1024).toFixed(1) + ' KiB' : (bytes / (1024 * 1024)).toFixed(1) + ' MiB'
+}
 async function showConfig() {
   if (!settingsPath.value) return
   const directory = settingsPath.value.slice(0, Math.max(settingsPath.value.lastIndexOf('\\'), settingsPath.value.lastIndexOf('/')))
@@ -312,7 +341,7 @@ onBeforeUnmount(() => unlisten?.())
               <div class="header-preset"><div class="header-preset-heading"><ShieldCheck/><strong>请求头替换</strong><Button variant="ghost" size="sm" @click="headersOpen = true">查看对照<ChevronRight/></Button></div><dl class="header-preset-values"><div v-for="header in headerPreset" :key="header.name"><dt>{{ header.name }}</dt><dd :title="header.value">{{ header.value }}</dd></div></dl></div>
             </section>
 
-            <section class="surface network-card"><div class="network-item"><Label>连接方式</Label><Select v-model="connectionMode" :disabled="editorDisabled"><SelectTrigger class="full-width" aria-label="连接方式"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="direct">直接连接</SelectItem><SelectItem value="proxy">HTTP 代理</SelectItem></SelectContent></Select></div><div class="network-item port-field"><Label for="listen-port">监听端口</Label><Input id="listen-port" :model-value="settings.port" type="number" min="1024" max="65535" :disabled="editorDisabled" @update:model-value="changePort"/></div><div class="network-item access-field"><Label for="lan-access">允许所有 IP 访问</Label><div class="access-toggle"><Switch id="lan-access" v-model="settings.lan" :disabled="editorDisabled"/><span>{{ settings.lan ? '0.0.0.0' : '仅本机' }}</span></div></div><div class="network-item ip-field"><Label>出口 IP<span v-if="ipMode">{{ ipMode }}</span></Label><div class="ip-value"><span :class="{ muted: !ip }">{{ busy.has('ip') ? '正在查询…' : ip || '尚未查询' }}</span><Button variant="ghost" size="sm" :disabled="busy.has('ip') || editorDisabled" @click="refreshIp"><LoaderCircle v-if="busy.has('ip')" class="spin"/><Globe v-else/>查询</Button></div></div><div v-if="connectionMode === 'proxy'" class="proxy-address-field field"><Label for="outbound-proxy">HTTP 代理地址</Label><Input id="outbound-proxy" v-model="profile.proxyUrl" class="mono-input" placeholder="http://127.0.0.1:7890" :disabled="editorDisabled"/></div></section>
+            <section class="surface network-card"><div class="network-item"><Label>连接方式</Label><Select v-model="connectionMode" :disabled="editorDisabled"><SelectTrigger class="full-width" aria-label="连接方式"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="direct">直接连接</SelectItem><SelectItem value="proxy">HTTP 代理</SelectItem></SelectContent></Select></div><div class="network-item port-field"><Label for="listen-port">监听端口</Label><Input id="listen-port" :model-value="settings.port" type="number" min="1024" max="65535" :disabled="editorDisabled" @update:model-value="changePort"/></div><div class="network-item access-field"><Label for="lan-access">允许所有 IP 访问</Label><div class="access-toggle"><Switch id="lan-access" v-model="settings.lan" :disabled="editorDisabled"/><span>{{ settings.lan ? '0.0.0.0' : '仅本机' }}</span></div></div><div class="network-item ip-field"><Label>出口 IP<span v-if="ipMode">{{ ipMode }}</span></Label><div class="ip-value"><span :class="{ muted: !ip }">{{ busy.has('ip') ? '正在查询…' : ip || '尚未查询' }}</span><Button variant="ghost" size="sm" :disabled="busy.has('ip') || editorDisabled" @click="refreshIp"><LoaderCircle v-if="busy.has('ip')" class="spin"/><Globe v-else/>查询</Button></div></div><div v-if="connectionMode === 'proxy'" class="proxy-address-field field"><Label for="outbound-proxy">HTTP 代理地址</Label><Input id="outbound-proxy" v-model="profile.proxyUrl" class="mono-input" placeholder="http://127.0.0.1:7890" :disabled="editorDisabled"/></div><div class="startup-options"><div class="rule-title"><Label for="launch-on-login">开机启动</Label><Switch id="launch-on-login" v-model="launchOnLogin" :disabled="editorDisabled"/></div><div class="rule-title"><Label for="auto-start-proxy">启动软件时开启代理</Label><Switch id="auto-start-proxy" v-model="autoStartProxy" :disabled="editorDisabled"/></div></div></section>
           </div>
 
           <div class="address-bar"><Link2/><span class="address-label">本机</span><code>{{ localAddress }}</code><button class="inline-copy" aria-label="复制本机地址" @click="copy(localAddress,'local')"><CheckCheck v-if="copied === 'local'"/><Copy v-else/></button><template v-if="settings?.lan"><span class="address-divider"/><span class="address-label">局域网</span><code class="lan-code">{{ status.running ? status.lan[0] || '未检测到局域网地址' : '启动后显示' }}</code><button v-if="status.running && status.lan[0]" class="inline-copy" aria-label="复制局域网地址" @click="copy(status.lan[0]!,'lan')"><CheckCheck v-if="copied === 'lan'"/><Copy v-else/></button></template><span class="key-free">客户端无需 API Key</span></div>
@@ -332,6 +361,29 @@ onBeforeUnmount(() => unlisten?.())
 
     <Dialog :open="!!detail" @update:open="value => { if (!value) detail = null }"><DialogContent class="rewrite-dialog"><DialogHeader><DialogTitle>请求改写详情</DialogTitle><DialogDescription>{{ detail?.time }} · {{ detail?.message }}</DialogDescription></DialogHeader><pre class="rewrite-content">{{ JSON.stringify(detail?.detail, null, 2) }}</pre><DialogFooter><Button variant="outline" @click="copy(JSON.stringify(detail?.detail, null, 2),'detail')"><Copy/>复制详情</Button></DialogFooter></DialogContent></Dialog>
 
-    <Dialog v-model:open="aboutOpen"><DialogContent class="about-dialog"><DialogHeader><DialogTitle class="sr-only">关于代理</DialogTitle><DialogDescription class="sr-only">版本信息、本地配置与软件更新</DialogDescription></DialogHeader><div class="about-brand"><BrandMark/><h2>代理</h2><span class="about-version">VERSION {{ version }} <span>·</span> WINDOWS x64</span></div><div class="about-stack"><span>Rust</span><span>Tauri 2</span><span>Vue 3</span><span>shadcn-vue</span></div><div class="about-config"><FolderOpen/><div><strong>配置保存在本机</strong><code>{{ settingsPath }}</code></div><Button variant="ghost" size="icon-sm" aria-label="打开配置目录" @click="showConfig"><ArrowUpRight/></Button></div><div v-if="updateInfo" class="update-message" role="status">{{ updateInfo.message }}</div><div class="about-actions"><Button variant="outline" @click="openUrl('https://github.com/charliecola/proxy')"><ExternalLink/>GitHub 源码</Button><Button v-if="updateInfo?.available" :disabled="busy.has('install') || status.active > 0" @click="installUpdate"><LoaderCircle v-if="busy.has('install')" class="spin"/><ArrowDownToLine v-else/>{{ busy.has('install') ? '下载并校验中' : '安装更新' }}</Button><Button v-else :disabled="busy.has('update')" @click="checkUpdate"><LoaderCircle v-if="busy.has('update')" class="spin"/><RefreshCw v-else/>检查更新</Button></div><p class="about-bottom">更新时保留本地 JSON 配置。</p></DialogContent></Dialog>
+    <Dialog v-model:open="aboutOpen">
+      <DialogContent class="about-dialog">
+        <DialogHeader><DialogTitle class="sr-only">关于代理</DialogTitle><DialogDescription class="sr-only">版本信息、本地配置与软件更新</DialogDescription></DialogHeader>
+        <div class="about-brand"><BrandMark/><h2>代理</h2><span class="about-version">VERSION {{ version }} <span>·</span> WINDOWS x64</span></div>
+        <div class="about-stack"><span>Rust</span><span>Tauri 2</span><span>Vue 3</span><span>shadcn-vue</span></div>
+        <div class="about-config"><FolderOpen/><div><strong>配置保存在本机</strong><code>{{ settingsPath }}</code></div><Button variant="ghost" size="icon-sm" aria-label="打开配置目录" @click="showConfig"><ArrowUpRight/></Button></div>
+        <div v-if="updateInfo && !updateProgress" class="update-message" role="status">{{ updateInfo.message }}</div>
+        <div v-if="updateProgress" class="update-progress" :class="{ error: updateError }" :aria-busy="busy.has('install')">
+          <div class="update-progress-heading"><span role="status"><Info v-if="updateError"/><LoaderCircle v-else class="spin"/>{{ updateStage }}</span><strong v-if="updatePercent !== null">{{ updatePercent }}<small>%</small></strong></div>
+          <ProgressRoot class="update-progress-track" :model-value="updatePercent" :max="100" :get-value-label="() => '更新文件下载进度'">
+            <ProgressIndicator class="update-progress-fill" :style="updatePercent === null ? undefined : { width: updatePercent + '%' }"/>
+          </ProgressRoot>
+          <div class="update-progress-size"><span>{{ downloadSize(updateProgress.downloadedBytes) }}<template v-if="updateProgress.totalBytes"> / {{ downloadSize(updateProgress.totalBytes) }}</template></span><span v-if="updateInfo?.version">v{{ updateInfo.version }}</span></div>
+          <p v-if="updateError" class="update-error" role="alert">{{ updateError }}</p>
+        </div>
+        <p v-if="updateInfo?.available && status.active > 0 && !busy.has('install')" class="update-waiting" role="status"><Info/>还有 {{ status.active }} 个活跃请求，结束后即可安装更新。</p>
+        <div class="about-actions">
+          <Button variant="outline" @click="openUrl('https://github.com/charliecola/proxy')"><ExternalLink/>GitHub 源码</Button>
+          <Button v-if="updateInfo?.available" :disabled="busy.has('install') || status.active > 0" @click="installUpdate"><LoaderCircle v-if="busy.has('install')" class="spin"/><RefreshCw v-else-if="updateError"/><ArrowDownToLine v-else/>{{ busy.has('install') ? updateStage : status.active > 0 ? '等待请求结束' : updateError ? '重试更新' : '安装更新' }}</Button>
+          <Button v-else :disabled="busy.has('update')" @click="checkUpdate"><LoaderCircle v-if="busy.has('update')" class="spin"/><RefreshCw v-else/>{{ busy.has('update') ? '检查中' : '检查更新' }}</Button>
+        </div>
+        <p class="about-bottom">更新时保留本地 JSON 配置。</p>
+      </DialogContent>
+    </Dialog>
   </TooltipProvider>
 </template>
