@@ -27,6 +27,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
+          cache-on-failure: true
       - run: npm ci
       - name: Build universal disk image
         run: npm run tauri -- build --ci --target universal-apple-darwin --bundles dmg -- --locked
@@ -49,7 +50,7 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$app"
           exe="$app/Contents/MacOS/$(/usr/bin/plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")"
           lipo -archs "$exe"
-          lipo -verify_arch arm64 x86_64 "$exe"
+          lipo "$exe" -verify_arch arm64 x86_64
           actual=$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
           [[ "$actual" = "$(node -p "require('./package.json').version")" ]]
           start='{"id":1,"op":"start","settings":{"schemaVersion":1,"selectedId":"local","port":18765,"lan":false,"theme":"light","profiles":[{"id":"local","name":"local","baseUrl":"http://127.0.0.1:18766/v1","apiKey":"","model":"local","protocol":"responses","reasoning":"follow","forceModel":false,"proxyUrl":"","models":[]}]}}'
