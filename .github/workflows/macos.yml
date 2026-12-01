@@ -1,0 +1,63 @@
+name: macOS desktop
+on:
+  push:
+    branches: ['build/macos-universal']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 50
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install Rust targets
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add --toolchain stable aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - run: npm ci
+      - name: Build universal disk image
+        run: npm run tauri -- build --ci --target universal-apple-darwin --bundles dmg -- --locked
+      - name: Verify the packaged application
+        shell: bash
+        run: |
+          set -euo pipefail
+          images=(src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg)
+          [[ ${#images[@]} -eq 1 && -f "${images[0]}" ]]
+          mkdir release-output
+          image="$PWD/release-output/Proxy-macOS-universal.dmg"
+          cp "${images[0]}" "$image"
+          hdiutil verify "$image"
+          mount=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$image"
+          trap 'hdiutil detach "$mount"' EXIT
+          apps=("$mount"/*.app)
+          [[ ${#apps[@]} -eq 1 && -d "${apps[0]}" ]]
+          app="${apps[0]}"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          exe="$app/Contents/MacOS/$(/usr/bin/plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")"
+          lipo -archs "$exe"
+          lipo -verify_arch arm64 x86_64 "$exe"
+          actual=$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
+          [[ "$actual" = "$(node -p "require('./package.json').version")" ]]
+          start='{"id":1,"op":"start","settings":{"schemaVersion":1,"selectedId":"local","port":18765,"lan":false,"theme":"light","profiles":[{"id":"local","name":"local","baseUrl":"http://127.0.0.1:18766/v1","apiKey":"","model":"local","protocol":"responses","reasoning":"follow","forceModel":false,"proxyUrl":"","models":[]}]}}'
+          printf '%s\n' "$start" '{"id":2,"op":"stop"}' | "$exe" --headless > "$RUNNER_TEMP/proxy-smoke.jsonl"
+          jq -s -e 'any(.[]; .id == 1 and .ok and .result.running and .result.port == 18765) and any(.[]; .id == 2 and .ok and .result.running == false)' "$RUNNER_TEMP/proxy-smoke.jsonl"
+          (cd release-output && shasum -a 256 Proxy-macOS-universal.dmg > Proxy-macOS-universal.dmg.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Proxy-macOS-universal
+          path: release-output/*
+          if-no-files-found: error

@@ -5,6 +5,8 @@ mod convert;
 mod engine;
 #[cfg(windows)]
 mod port;
+mod prompts;
+mod speed;
 mod update;
 
 use config::Settings;
@@ -26,7 +28,7 @@ struct AppState {
 
 #[tauri::command]
 fn bootstrap(state: tauri::State<'_, AppState>) -> Value {
-    json!({"settings":state.settings.lock().unwrap().clone(),"settingsPath":state.path.to_string_lossy(),"status":state.engine.status(),"logs":state.engine.logs(),"version":env!("CARGO_PKG_VERSION"),"headerPreset":engine::header_preset()})
+    json!({"settings":state.settings.lock().unwrap().clone(),"settingsPath":state.path.to_string_lossy(),"status":state.engine.status(),"logs":state.engine.logs(),"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"headerPreset":engine::header_preset()})
 }
 
 fn set_launch_on_login(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
@@ -114,10 +116,19 @@ async fn fetch_ip(
 #[tauri::command]
 async fn probe_stream(
     state: tauri::State<'_, AppState>,
+    profile: config::Profile,
     id: String,
     prompt: String,
 ) -> Result<Value, String> {
-    state.engine.probe(id, prompt).await
+    state.engine.probe(profile, id, prompt).await
+}
+
+#[tauri::command]
+fn profile_speed(
+    state: tauri::State<'_, AppState>,
+    profile_id: String,
+) -> Option<speed::SpeedSnapshot> {
+    state.engine.profile_speed(&profile_id)
 }
 
 #[tauri::command]
@@ -162,9 +173,17 @@ async fn install_update(
         downloaded_bytes: download.size,
         total_bytes: Some(download.size),
     });
-    state.engine.stop().await;
-    update::launch_replacement(download.path)?;
-    app.exit(0);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        update::open_disk_image(download.path)?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        state.engine.stop().await;
+        update::launch_replacement(download.path)?;
+        app.exit(0);
+    }
     Ok(())
 }
 
@@ -259,6 +278,7 @@ fn main() {
             fetch_models,
             fetch_ip,
             probe_stream,
+            profile_speed,
             clear_logs,
             save_theme,
             check_update,
@@ -295,14 +315,21 @@ async fn headless() {
                 engine.clear_logs();
                 Ok(json!(engine.logs()))
             }
-            "probe" => {
-                engine
-                    .probe(
-                        id.to_string(),
-                        message["prompt"].as_str().unwrap_or("").into(),
-                    )
-                    .await
-            }
+            "speed" => Ok(json!(
+                engine.profile_speed(message["profileId"].as_str().unwrap_or(""))
+            )),
+            "probe" => match serde_json::from_value(message["profile"].clone()) {
+                Ok(profile) => {
+                    engine
+                        .probe(
+                            profile,
+                            id.to_string(),
+                            message["prompt"].as_str().unwrap_or("").into(),
+                        )
+                        .await
+                }
+                Err(error) => Err(error.to_string()),
+            },
             "models" => match serde_json::from_value(message["profile"].clone()) {
                 Ok(profile) => engine.models(&profile).await.map(|value| json!(value)),
                 Err(error) => Err(error.to_string()),

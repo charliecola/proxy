@@ -188,7 +188,10 @@ h1 { margin: 0; font-size: 22px; font-weight: 600; line-height: 1.4; letter-spac
 .section-icon { display: grid; place-items: center; width: 20px; height: 24px; color: var(--primary); }
 .section-icon svg { width: 17px; height: 17px; stroke-width: 1.7; }
 h2 { margin: 0; font-size: 15px; font-weight: 600; line-height: 24px; letter-spacing: .15px; }
-.delete-profile { margin-left: auto; color: var(--muted-ink); }
+.provider-heading { flex-wrap: wrap; }
+.provider-heading .probe-action { margin-left: auto; }
+.delete-profile { color: var(--muted-ink); }
+.probe-target { overflow-wrap: anywhere; }
 .delete-profile:hover { color: var(--destructive); }
 .field { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
 .provider-card > .field, .provider-card > .field-row { margin-top: 14px; }
@@ -208,6 +211,7 @@ h2 { margin: 0; font-size: 15px; font-weight: 600; line-height: 24px; letter-spa
 .rule-block { padding-bottom: 15px; }
 .rule-block + .rule-block { border-top: 1px solid var(--border); padding-top: 15px; }
 .rule-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.prompt-sync { margin-top: 12px; }
 .rule-title label { color: var(--ink); font-size: 14px; }
 .rule-block p { color: var(--muted-ink); font-size: 13px; line-height: 21px; margin: 7px 0 11px; }
 .rule-foot { display: flex; align-items: center; gap: 7px; font-size: 12px; }

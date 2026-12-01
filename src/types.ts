@@ -1,6 +1,6 @@
 export interface Profile {
   id: string; name: string; baseUrl: string; apiKey: string; model: string;
-  protocol: 'responses' | 'chat'; reasoning: string; forceModel: boolean;
+  protocol: 'responses' | 'chat'; reasoning: string; forceModel: boolean; syncModelPrompt: boolean;
   proxyUrl: string; models: string[];
 }
 export interface Settings {
@@ -20,16 +20,19 @@ export interface Status extends RequestMetrics {
   local: string; lan: string[]; model: string; profileId: string;
 }
 export interface HeaderPreset { name: string; value: string }
-export interface RequestRewrite { profileId: string; path: string; target: string; headers: { name: string; before: string | null; after: string | null }[]; model: { before: unknown; after: unknown }; reasoning: { before: unknown; after: unknown }; converted: boolean }
+export interface RequestRewrite { profileId: string; path: string; target: string; headers: { name: string; before: string | null; after: string | null }[]; model: { before: unknown; after: unknown }; promptSync: string | null; reasoning: { before: unknown; after: unknown }; converted: boolean }
 export interface LogEntry { id: number; time: string; level: string; message: string; detail: RequestRewrite | null }
-export interface Bootstrap { settings: Settings; settingsPath: string; status: Status; logs: LogEntry[]; version: string; headerPreset: HeaderPreset[] }
+export interface Bootstrap { settings: Settings; settingsPath: string; status: Status; logs: LogEntry[]; version: string; platform: string; arch: string; headerPreset: HeaderPreset[] }
 export interface ProbeMetrics { firstMs: number; elapsedMs: number; chars: number }
+export interface ReplySpeed { chars: number; elapsedMs: number; charsPerSecond: number; completedAt: number }
+export interface SpeedSnapshot { total: number; samples: ReplySpeed[]; average: number }
 export interface UpdateInfo { available: boolean; message: string; version?: string; notes?: string }
 export interface UpdateProgress {
   phase: 'preparing' | 'downloading' | 'verifying' | 'installing';
   downloadedBytes: number; totalBytes: number | null;
 }
 export type EngineEvent =
+  | { kind: 'speedRecorded'; profileId: string }
   | { kind: 'log'; entry: LogEntry }
   | { kind: 'status'; status: Status }
   | ({ kind: 'metrics' } & RequestMetrics)

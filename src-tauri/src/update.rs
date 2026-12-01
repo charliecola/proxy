@@ -10,6 +10,10 @@ use std::{
 use tauri::ipc::Channel;
 
 const REPOSITORY: &str = "charliecola/proxy";
+#[cfg(target_os = "macos")]
+const ASSET_NAME: &str = "Proxy-macOS-universal.dmg";
+#[cfg(not(target_os = "macos"))]
+const ASSET_NAME: &str = "Proxy.exe";
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +62,19 @@ pub async fn check() -> Result<Value, String> {
     let remote =
         semver::Version::parse(tag.trim_start_matches('v')).map_err(|_| "远端版本号无效。")?;
     let local = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let checksum_name = format!("{ASSET_NAME}.sha256");
+    let includes = |name: &str| {
+        release["assets"].as_array().is_some_and(|assets| {
+            assets
+                .iter()
+                .any(|asset| asset["name"].as_str() == Some(name))
+        })
+    };
+    if remote > local && !(includes(ASSET_NAME) && includes(&checksum_name)) {
+        return Ok(
+            json!({"available":false,"message":format!("v{remote} 尚未发布适用于本机的安装包及校验文件。")}),
+        );
+    }
     let available = remote > local;
     Ok(
         json!({"available":available,"version":remote.to_string(),"message":if available {format!("发现新版本 {remote}")}else{"当前已是最新版本。".into()},"notes":release["body"]}),
@@ -107,11 +124,12 @@ pub async fn download(on_progress: &Channel<UpdateProgress>) -> Result<Downloade
         .ok_or("正式版本没有安装文件。")?;
     let asset = assets
         .iter()
-        .find(|x| x["name"] == "Proxy.exe")
-        .ok_or("正式版本未提供 Proxy.exe。")?;
+        .find(|x| x["name"] == ASSET_NAME)
+        .ok_or("正式版本未提供适用于本机的安装包。")?;
+    let checksum_name = format!("{ASSET_NAME}.sha256");
     let checksum = assets
         .iter()
-        .find(|x| x["name"] == "Proxy.exe.sha256")
+        .find(|x| x["name"].as_str() == Some(checksum_name.as_str()))
         .ok_or("正式版本未提供校验文件。")?;
     let asset_url = allowed_url(asset)?;
     let checksum_url = allowed_url(checksum)?;
@@ -168,14 +186,16 @@ pub async fn download(on_progress: &Channel<UpdateProgress>) -> Result<Downloade
         return Err("更新文件下载不完整，请重试。".into());
     }
     progress(UpdatePhase::Verifying, size, Some(size));
-    if !bytes.starts_with(b"MZ")
-        || hex::encode(Sha256::digest(&bytes)) != expected.to_ascii_lowercase()
-    {
+    #[cfg(target_os = "macos")]
+    let format_ok = bytes.len() >= 512 && bytes[bytes.len() - 512..].starts_with(b"koly");
+    #[cfg(not(target_os = "macos"))]
+    let format_ok = bytes.starts_with(b"MZ");
+    if !format_ok || hex::encode(Sha256::digest(&bytes)) != expected.to_ascii_lowercase() {
         return Err("更新文件校验失败，未安装。".into());
     }
     let directory = std::env::temp_dir().join(format!("Proxy-update-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&directory).map_err(|_| "创建更新目录失败。")?;
-    let executable = directory.join("Proxy.exe");
+    let executable = directory.join(ASSET_NAME);
     fs::write(&executable, bytes).map_err(|_| "保存更新失败。")?;
     Ok(DownloadedUpdate {
         path: executable,
@@ -199,6 +219,19 @@ fn allowed_url(asset: &Value) -> Result<String, String> {
     Ok(address.into())
 }
 
+#[cfg(target_os = "macos")]
+pub fn open_disk_image(download: PathBuf) -> Result<(), String> {
+    let status = Command::new("/usr/bin/open")
+        .arg(download)
+        .status()
+        .map_err(|error| format!("无法打开磁盘映像：{error}"))?;
+    if !status.success() {
+        return Err("系统未能打开安装包。".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn launch_replacement(download: PathBuf) -> Result<(), String> {
     let target = std::env::current_exe().map_err(|_| "无法定位当前程序。")?;
     let directory = download.parent().ok_or("更新目录无效。")?;

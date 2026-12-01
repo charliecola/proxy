@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, watch } from 'vue'
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
@@ -7,6 +7,7 @@ import { openPath, openUrl } from '@tauri-apps/plugin-opener'
 import { ProgressIndicator, ProgressRoot } from 'reka-ui'
 import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Check, CheckCheck, ChevronDown, ChevronRight, CircleHelp, Copy, ExternalLink, FolderOpen, Globe, Info, Link2, LoaderCircle, Maximize2, Minus, Moon, Network, Play, Plus, Radio, RefreshCw, Save, Settings2, ShieldCheck, SlidersHorizontal, Square, Sun, Terminal, Trash2, X, MessageSquareText } from '@lucide/vue'
 import BrandMark from '@/components/BrandMark.vue'
+import ProfileSpeed from '@/components/ProfileSpeed.vue'
 import StartupScreen from '@/components/StartupScreen.vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -24,11 +25,15 @@ const DEFAULT_PORT = 18765
 const LOG_LIMIT = 600
 const status = ref<Status>({ running: false, active: 0, total: 0, revision: 0, connections: [], port: DEFAULT_PORT, local: '', lan: [], model: '', profileId: '' })
 const connectionsOpen = ref(false)
+const speedRevision = ref(0)
 const connectionNow = ref(Date.now())
 const connectionPhases = { receiving: '接收请求', waiting: '等待上游', streaming: '流式返回', responding: '接收响应' }
 const logs = ref<LogEntry[]>([])
 const settingsPath = ref('')
 const version = ref('1.0.2')
+const platform = ref('')
+const architecture = ref('')
+const platformLabel = computed(() => platform.value === 'macos' ? `macOS · ${architecture.value === 'aarch64' ? 'Apple 芯片' : 'Intel'}` : platform.value === 'windows' ? 'Windows' : platform.value)
 const savedStamp = ref('')
 const booted = ref(false)
 const introDone = ref(false)
@@ -55,12 +60,17 @@ const updatePercent = computed(() => {
   const progress = updateProgress.value
   return progress?.totalBytes ? Math.min(100, Math.floor(progress.downloadedBytes / progress.totalBytes * 100)) : null
 })
-const updateStage = computed(() => updateError.value ? '更新失败' : updateProgress.value ? updatePhases[updateProgress.value.phase] : '')
+const updateStage = computed(() => updateError.value ? '更新失败' : updateProgress.value ? (updateProgress.value.phase === 'installing' && platform.value === 'macos' ? '正在打开安装包' : updatePhases[updateProgress.value.phase]) : '')
 const testOpen = ref(false)
 const testTab = ref('answer')
-const test = ref({ id: '', prompt: '上海今天天气怎么样？如果你无法查询实时天气，请直接说明，不要编造天气数据。', answer: '', raw: '', request: '', state: 'idle' as 'idle' | 'running' | 'done' | 'error', error: '', metrics: null as ProbeMetrics | null })
+function newTest() {
+  return { id: '', profileId: '', profileName: '', model: '', prompt: '上海今天天气怎么样？如果你无法查询实时天气，请直接说明，不要编造天气数据。', answer: '', raw: '', request: '', state: 'idle' as 'idle' | 'running' | 'done' | 'error', error: '', metrics: null as ProbeMetrics | null }
+}
+const test = ref(newTest())
+const runningTests = shallowReactive(new Map<string, ReturnType<typeof newTest>>())
 let unlisten: UnlistenFn | undefined
 const profile = computed(() => settings.value?.profiles.find(p => p.id === settings.value?.selectedId))
+const selectedTest = computed(() => [...runningTests.values()].find(run => run.profileId === profile.value?.id))
 const changing = computed(() => busy.value.has('apply') || busy.value.has('toggle'))
 function stamp() { return settings.value ? JSON.stringify({ ...settings.value, theme: undefined }) : '' }
 const dirty = computed(() => booted.value && stamp() !== savedStamp.value)
@@ -114,7 +124,7 @@ function changePort(value: unknown) { if (settings.value) settings.value.port = 
 function selectProfile(id: string) { if (!changing.value && settings.value) { settings.value.selectedId = id; ip.value = '' } }
 function addProfile() {
   if (!settings.value) return
-  const item: Profile = { id: crypto.randomUUID(), name: '新中转', baseUrl: 'https://api.xingchiapi.com/v1', apiKey: '', model: 'gpt-6.1-sol', protocol: 'responses', reasoning: 'high', forceModel: true, proxyUrl: '', models: [] }
+  const item: Profile = { id: crypto.randomUUID(), name: '新中转', baseUrl: 'https://api.xingchiapi.com/v1', apiKey: '', model: 'gpt-6.1-sol', protocol: 'responses', reasoning: 'high', forceModel: true, syncModelPrompt: true, proxyUrl: '', models: [] }
   settings.value.profiles.push(item); settings.value.selectedId = item.id; page.value = 'console'
 }
 function deleteProfile() {
@@ -146,14 +156,19 @@ async function copy(value: string, key: string) {
 }
 async function clearLogs() { await run('clear', async () => { await invoke('clear_logs'); logs.value = [] }) }
 async function startTest() {
-  if (!status.value.running) { notify('请先启动并应用代理配置。', true); return }
-  if (test.value.state === 'running') { testOpen.value = true; return }
-  Object.assign(test.value, { id: crypto.randomUUID(), answer: '', raw: '', request: '', state: 'running', error: '', metrics: null })
+  if (!profile.value) return
+  if (selectedTest.value) { test.value = selectedTest.value; testOpen.value = true; return }
+  const selected = plain(profile.value)
+  const current = reactive(newTest())
+  Object.assign(current, { id: crypto.randomUUID(), profileId: selected.id, profileName: selected.name, model: selected.model, prompt: test.value.prompt, state: 'running' })
+  runningTests.set(current.id, current)
+  test.value = current
   testOpen.value = true; testTab.value = 'answer'
   try {
-    const metrics = await invoke<ProbeMetrics>('probe_stream', { id: test.value.id, prompt: test.value.prompt })
-    test.value.metrics = metrics; test.value.state = 'done'
-  } catch (error) { test.value.error = errorText(error); test.value.state = 'error' }
+    current.metrics = await invoke<ProbeMetrics>('probe_stream', { profile: selected, id: current.id, prompt: current.prompt })
+    current.state = 'done'
+  } catch (error) { current.error = errorText(error); current.state = 'error' }
+  finally { runningTests.delete(current.id) }
 }
 function updateStatus(next: Status) {
   const { active, total, revision, connections } = status.value
@@ -166,6 +181,9 @@ function connectionDuration(startedAt: number) {
 }
 function receive(event: EngineEvent) {
   if (event.kind === 'status') updateStatus(event.status)
+  else if (event.kind === 'speedRecorded') {
+    if (event.profileId === profile.value?.id) speedRevision.value++
+  }
   else if (event.kind === 'metrics') {
     if (event.revision < status.value.revision) return
     const { kind, ...metrics } = event
@@ -173,12 +191,12 @@ function receive(event: EngineEvent) {
   }
   else if (event.kind === 'log') { logs.value.push(event.entry); if (logs.value.length > LOG_LIMIT) logs.value.splice(0, logs.value.length - LOG_LIMIT) }
   else if (event.kind === 'logsCleared') logs.value = []
-  else if (event.kind === 'probe' && event.id === test.value.id) {
-    if (event.phase === 'delta') test.value.answer += event.text ?? ''
-    if (event.phase === 'raw') test.value.raw += event.text ?? ''
-    if (event.phase === 'request') test.value.request = event.text ?? ''
-    if (event.phase === 'complete') { test.value.state = 'done'; test.value.metrics = event.metrics ?? null }
-    if (event.phase === 'error') { test.value.state = 'error'; test.value.error = event.text ?? '测试失败。' }
+  else if (event.kind === 'probe') {
+    const current = runningTests.get(event.id) ?? (test.value.id === event.id ? test.value : undefined)
+    if (!current) return
+    if (event.phase === 'delta') current.answer += event.text ?? ''
+    if (event.phase === 'raw') current.raw += event.text ?? ''
+    if (event.phase === 'request') current.request = event.text ?? ''
   }
 }
 async function switchTheme(event: MouseEvent) {
@@ -217,7 +235,13 @@ async function installUpdate() {
     updateError.value = ''
     updateProgress.value = { phase: 'preparing', downloadedBytes: 0, totalBytes: null }
     const onProgress = new Channel<UpdateProgress>(progress => { updateProgress.value = progress })
-    try { await invoke('install_update', { onProgress }) }
+    try {
+      await invoke('install_update', { onProgress })
+      if (platform.value === 'macos') {
+        updateProgress.value = null
+        updateInfo.value = { available: false, message: '安装包已打开。请退出「代理」，将新版本拖入「应用程序」替换。' }
+      }
+    }
     catch (error) { updateError.value = errorText(error); throw error }
   })
 }
@@ -232,10 +256,11 @@ async function showConfig() {
 }
 onMounted(async () => {
   try {
-    if (!isTauri()) throw new Error('请从「代理.exe」打开桌面应用。')
+    if (!isTauri()) throw new Error('请从「代理」桌面应用打开。')
     unlisten = await listen<EngineEvent>('proxy:event', event => receive(event.payload))
     const result = await invoke<Bootstrap>('bootstrap')
     settings.value = result.settings; settingsPath.value = result.settingsPath; version.value = result.version
+    platform.value = result.platform; architecture.value = result.arch
     headerPreset.value = result.headerPreset
     updateStatus(result.status); logs.value = result.logs; theme.value = result.settings.theme
     document.documentElement.classList.toggle('dark', theme.value === 'dark')
@@ -320,7 +345,6 @@ onBeforeUnmount(() => unlisten?.())
                 <Button class="launch-button" :class="{ 'stop-button': status.running }" :disabled="editorDisabled" @click="toggle"><LoaderCircle v-if="changing" class="spin"/><Square v-else-if="status.running" class="stop-symbol"/><Play v-else class="play-symbol"/>{{ changing ? '处理中' : status.running ? '停止代理' : '启动代理' }}</Button>
                 <Button variant="outline" :disabled="editorDisabled" @click="apply"><LoaderCircle v-if="busy.has('apply')" class="spin"/><Check v-else/>应用</Button>
                 <Button variant="outline" :disabled="editorDisabled" @click="save"><LoaderCircle v-if="busy.has('save')" class="spin"/><Save v-else/>仅保存</Button>
-                <Button variant="outline" :disabled="!status.running || editorDisabled" @click="startTest"><LoaderCircle v-if="test.state === 'running'" class="spin"/><MessageSquareText v-else/>测试流式回复</Button>
               </div>
               <span class="apply-hint">应用会同时保存配置</span>
             </div>
@@ -328,15 +352,22 @@ onBeforeUnmount(() => unlisten?.())
 
           <div class="editor-grid">
             <section class="surface provider-card">
-              <div class="section-heading"><span class="section-icon"><Link2/></span><div><h2>中转配置</h2></div><Tooltip><TooltipTrigger as-child><Button class="delete-profile" variant="ghost" size="icon-sm" aria-label="删除当前中转" :disabled="settings.profiles.length < 2 || editorDisabled" @click="deleteOpen = true"><Trash2/></Button></TooltipTrigger><TooltipContent>删除当前中转</TooltipContent></Tooltip></div>
+              <div class="section-heading provider-heading">
+                <span class="section-icon"><Link2/></span><h2>中转配置</h2>
+                <Button class="probe-action" variant="outline" size="sm" @click="startTest"><LoaderCircle v-if="selectedTest" class="spin"/><MessageSquareText v-else/>{{ selectedTest ? '查看测试' : '测试流式回复' }}</Button>
+                <Tooltip><TooltipTrigger as-child><Button class="delete-profile" variant="ghost" size="icon-sm" aria-label="删除当前中转" :disabled="settings.profiles.length < 2 || editorDisabled" @click="deleteOpen = true"><Trash2/></Button></TooltipTrigger><TooltipContent>删除当前中转</TooltipContent></Tooltip>
+              </div>
               <div class="field-row two-columns"><div class="field"><Label for="profile-name">配置名称</Label><Input id="profile-name" v-model="profile.name" :disabled="editorDisabled" placeholder="为中转站起个名字"/></div><div class="field"><Label>上游接口</Label><Select v-model="profile.protocol" :disabled="editorDisabled"><SelectTrigger class="full-width" aria-label="上游接口"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="responses">Responses</SelectItem><SelectItem value="chat">Chat Completions</SelectItem></SelectContent></Select></div></div>
               <div class="field"><Label for="base-url">API 地址<span>含接口前缀，例如 /v1</span></Label><Input id="base-url" v-model="profile.baseUrl" :disabled="editorDisabled" class="mono-input" placeholder="https://api.example.com/v1" spellcheck="false"/></div>
               <div class="field"><Label for="api-key">上游密钥<span>仅保存到本机 JSON</span></Label><Input id="api-key" v-model="profile.apiKey" :disabled="editorDisabled" class="mono-input api-key" type="text" placeholder="填写上游 API Key；上游免密钥时可留空" autocomplete="off" spellcheck="false"/></div>
               <div class="model-field field"><Label for="target-model">目标模型<span>{{ profile.models.length ? profile.models.length + ' 个远端模型' : '支持手动填写' }}</span></Label><div class="model-row"><div class="model-input-wrap"><Input id="target-model" v-model="profile.model" :disabled="editorDisabled" class="mono-input" placeholder="输入或选择模型"/><Select v-model="profile.model" :disabled="editorDisabled || !modelOptions.length"><SelectTrigger class="model-picker-trigger" aria-label="选择远端模型"><span class="sr-only">远端模型</span></SelectTrigger><SelectContent class="model-menu"><SelectItem v-for="model in modelOptions" :key="model" :value="model">{{ model }}</SelectItem></SelectContent></Select></div><Button variant="outline" :disabled="busy.has('models') || editorDisabled" @click="refreshModels"><LoaderCircle v-if="busy.has('models')" class="spin"/><ArrowDownToLine v-else/>拉取模型</Button></div></div>
+              <ProfileSpeed :profile-id="profile.id" :revision="speedRevision"/>
             </section>
 
             <section class="surface rules-card"><div class="section-heading"><span class="section-icon"><Settings2/></span><div><h2>请求规则</h2></div></div>
-              <div class="rule-block"><div class="rule-title"><Label for="override-model">覆盖客户端模型</Label><Switch id="override-model" v-model="profile.forceModel" :disabled="editorDisabled"/></div><p>{{ profile.forceModel ? '所有请求统一使用左侧的目标模型。' : '保留客户端模型；未传时使用左侧模型。' }}</p><div class="rule-foot"><span class="rule-state" :class="{ enabled: profile.forceModel }">{{ profile.forceModel ? '已开启覆盖' : '跟随客户端' }}</span><ArrowRight/><code>{{ profile.forceModel ? profile.model : 'client.model' }}</code></div></div>
+              <div class="rule-block"><div class="rule-title"><Label for="override-model">覆盖客户端模型</Label><Switch id="override-model" v-model="profile.forceModel" :disabled="editorDisabled"/></div><p>{{ profile.forceModel ? '所有请求统一使用左侧的目标模型。' : '保留客户端模型；未传时使用左侧模型。' }}</p><div class="rule-foot"><span class="rule-state" :class="{ enabled: profile.forceModel }">{{ profile.forceModel ? '已开启覆盖' : '跟随客户端' }}</span><ArrowRight/><code>{{ profile.forceModel ? profile.model : 'client.model' }}</code></div>
+                <div class="rule-title prompt-sync"><Label for="sync-model-prompt">同步模型提示词</Label><Switch id="sync-model-prompt" v-model="profile.syncModelPrompt" :disabled="editorDisabled || !profile.forceModel"/></div>
+              </div>
               <div class="rule-block"><div class="rule-title"><Label for="override-reasoning">覆盖推理强度</Label><Switch id="override-reasoning" v-model="forceReasoning" :disabled="editorDisabled"/></div><p>{{ forceReasoning ? '将请求中的推理强度替换为下方设置。' : '保留客户端请求中的推理强度。' }}</p><Select v-model="reasoningValue" :disabled="!forceReasoning || editorDisabled"><SelectTrigger class="full-width" aria-label="推理强度"><SelectValue/></SelectTrigger><SelectContent><SelectItem v-for="effort in ['none','minimal','low','medium','high','xhigh','max','ultra']" :key="effort" :value="effort">{{ effort }}</SelectItem></SelectContent></Select><span class="field-hint">原样传递，实际支持范围取决于上游模型。</span></div>
               <div class="header-preset"><div class="header-preset-heading"><ShieldCheck/><strong>请求头替换</strong><Button variant="ghost" size="sm" @click="headersOpen = true">查看对照<ChevronRight/></Button></div><dl class="header-preset-values"><div v-for="header in headerPreset" :key="header.name"><dt>{{ header.name }}</dt><dd :title="header.value">{{ header.value }}</dd></div></dl></div>
             </section>
@@ -353,18 +384,18 @@ onBeforeUnmount(() => unlisten?.())
 
     <Transition name="notification"><div v-if="notice" class="notification" :class="{ error: notice.error }" role="status"><Info v-if="notice.error"/><Check v-else/><span>{{ notice.message }}</span><button aria-label="关闭提示" @click="notice = null"><X/></button></div></Transition>
 
-    <Dialog v-model:open="testOpen"><DialogContent class="test-dialog"><DialogHeader><DialogTitle class="dialog-heading"><span class="dialog-icon"><MessageSquareText/></span>流式测试<span class="dialog-heading-note">真实请求</span></DialogTitle><DialogDescription>查看实际回答、请求改写和原始响应。</DialogDescription></DialogHeader><div class="test-prompt"><Label for="test-question">测试问题</Label><Textarea id="test-question" v-model="test.prompt" :disabled="test.state === 'running'" rows="2"/></div><div class="test-status" :class="test.state"><span><LoaderCircle v-if="test.state === 'running'" class="spin"/><CheckCheck v-else-if="test.state === 'done'"/><Info v-else/>{{ test.state === 'running' ? '请求已发出，等待并持续接收上游数据…' : test.state === 'done' ? '已收到正文和完整的流式结束标记' : test.error || '准备测试' }}</span><small v-if="test.metrics">首字 {{ test.metrics.firstMs }} ms · 共 {{ (test.metrics.elapsedMs / 1000).toFixed(1) }} s</small></div><Tabs v-model="testTab" class="test-tabs"><TabsList><TabsTrigger value="answer">回答内容</TabsTrigger><TabsTrigger value="request">请求改写</TabsTrigger><TabsTrigger value="raw">原始响应</TabsTrigger></TabsList><TabsContent value="answer"><div class="test-output answer-output"><div v-if="!test.answer && test.state === 'running'" class="waiting-answer"><span/><span/><span/></div><template v-else>{{ test.answer || test.error || '还没有回答内容。' }}</template><span v-if="test.answer && test.state === 'running'" class="stream-cursor"/></div></TabsContent><TabsContent value="request"><pre class="test-output">{{ test.request || '请求准备好后会在这里展示。' }}</pre></TabsContent><TabsContent value="raw"><pre class="test-output">{{ test.raw || '上游返回后会在这里展示 HTTP 状态、响应头和原始正文。' }}</pre></TabsContent></Tabs><DialogFooter class="test-footer"><span v-if="test.metrics">{{ test.metrics.chars }} 字符</span><Button variant="outline" @click="copy(testTab === 'raw' ? test.raw : testTab === 'request' ? test.request : test.answer, 'test')"><Copy/>复制内容</Button><Button :disabled="test.state === 'running'" @click="startTest"><RefreshCw/>再次测试</Button></DialogFooter></DialogContent></Dialog>
+    <Dialog v-model:open="testOpen"><DialogContent class="test-dialog"><DialogHeader><DialogTitle class="dialog-heading"><span class="dialog-icon"><MessageSquareText/></span>流式测试<span class="dialog-heading-note">真实请求</span></DialogTitle><DialogDescription class="probe-target">测试中转：{{ test.profileName }} · 模型：{{ test.model }}</DialogDescription></DialogHeader><div class="test-prompt"><Label for="test-question">测试问题</Label><Textarea id="test-question" v-model="test.prompt" :disabled="test.state === 'running'" rows="2"/></div><div class="test-status" :class="test.state"><span><LoaderCircle v-if="test.state === 'running'" class="spin"/><CheckCheck v-else-if="test.state === 'done'"/><Info v-else/>{{ test.state === 'running' ? '请求已发出，等待并持续接收上游数据…' : test.state === 'done' ? '已收到正文和完整的流式结束标记' : test.error || '准备测试' }}</span><small v-if="test.metrics">首字 {{ test.metrics.firstMs }} ms · 共 {{ (test.metrics.elapsedMs / 1000).toFixed(1) }} s</small></div><Tabs v-model="testTab" class="test-tabs"><TabsList><TabsTrigger value="answer">回答内容</TabsTrigger><TabsTrigger value="request">请求改写</TabsTrigger><TabsTrigger value="raw">原始响应</TabsTrigger></TabsList><TabsContent value="answer"><div class="test-output answer-output"><div v-if="!test.answer && test.state === 'running'" class="waiting-answer"><span/><span/><span/></div><template v-else>{{ test.answer || test.error || '还没有回答内容。' }}</template><span v-if="test.answer && test.state === 'running'" class="stream-cursor"/></div></TabsContent><TabsContent value="request"><pre class="test-output">{{ test.request || '请求准备好后会在这里展示。' }}</pre></TabsContent><TabsContent value="raw"><pre class="test-output">{{ test.raw || '上游返回后会在这里展示 HTTP 状态、响应头和原始正文。' }}</pre></TabsContent></Tabs><DialogFooter class="test-footer"><span v-if="test.metrics">{{ test.metrics.chars }} 字符</span><Button variant="outline" @click="copy(testTab === 'raw' ? test.raw : testTab === 'request' ? test.request : test.answer, 'test')"><Copy/>复制内容</Button><Button :disabled="test.state === 'running'" @click="startTest"><RefreshCw/>再次测试</Button></DialogFooter></DialogContent></Dialog>
 
-    <Dialog v-model:open="headersOpen"><DialogContent class="headers-dialog"><DialogHeader><DialogTitle>请求头替换</DialogTitle><DialogDescription>向上游发送 Codex Desktop 的客户端标识；响应编码设为不压缩。</DialogDescription></DialogHeader><div class="header-context"><span>{{ profile?.name }}</span><code v-if="recentRequest">最近请求 {{ recentRequest.path }}</code><span v-else>尚无当前中转的请求记录</span></div><div class="header-table-scroll"><table class="header-table"><thead><tr><th>字段</th><th>客户端原始值</th><th>发送到上游</th></tr></thead><tbody><tr v-for="header in headerPreset" :key="header.name"><td><code>{{ header.name }}</code></td><td><code>{{ recentRequest ? recentRequest.headers.find(item => item.name === header.name)?.before ?? '未发送' : '暂无请求' }}</code></td><td><code>{{ header.value }}</code></td></tr></tbody></table></div><div class="authorization-rule"><code>Authorization</code><span>{{ profile?.apiKey ? '使用当前中转密钥（Bearer）' : '未配置上游密钥，不发送' }}</span></div><p class="header-auth-note">客户端密钥与 Cookie 会移除，上游密钥不写入日志。</p><DialogFooter><Button variant="outline" @click="headersOpen = false">关闭</Button></DialogFooter></DialogContent></Dialog>
+    <Dialog v-model:open="headersOpen"><DialogContent class="headers-dialog"><DialogHeader><DialogTitle>请求头替换</DialogTitle><DialogDescription>使用代理自身的客户端标识，请求上游返回未压缩的内容。</DialogDescription></DialogHeader><div class="header-context"><span>{{ profile?.name }}</span><code v-if="recentRequest">最近请求 {{ recentRequest.path }}</code><span v-else>尚无当前中转的请求记录</span></div><div class="header-table-scroll"><table class="header-table"><thead><tr><th>字段</th><th>客户端原始值</th><th>发送到上游</th></tr></thead><tbody><tr v-for="header in headerPreset" :key="header.name"><td><code>{{ header.name }}</code></td><td><code>{{ recentRequest ? recentRequest.headers.find(item => item.name === header.name)?.before ?? '未发送' : '暂无请求' }}</code></td><td><code>{{ header.value }}</code></td></tr></tbody></table></div><div class="authorization-rule"><code>Authorization</code><span>{{ profile?.apiKey ? '使用当前中转密钥（Bearer）' : '未配置上游密钥，不发送' }}</span></div><p class="header-auth-note">客户端密钥与 Cookie 会移除，上游密钥不写入日志。</p><DialogFooter><Button variant="outline" @click="headersOpen = false">关闭</Button></DialogFooter></DialogContent></Dialog>
 
     <Dialog v-model:open="deleteOpen"><DialogContent><DialogHeader><DialogTitle>删除这份中转配置？</DialogTitle><DialogDescription>将移除「{{ profile?.name }}」，点击保存或应用后写入配置文件。</DialogDescription></DialogHeader><DialogFooter><Button variant="outline" @click="deleteOpen = false">取消</Button><Button variant="destructive" @click="deleteProfile">删除配置</Button></DialogFooter></DialogContent></Dialog>
 
-    <Dialog :open="!!detail" @update:open="value => { if (!value) detail = null }"><DialogContent class="rewrite-dialog"><DialogHeader><DialogTitle>请求改写详情</DialogTitle><DialogDescription>{{ detail?.time }} · {{ detail?.message }}</DialogDescription></DialogHeader><pre class="rewrite-content">{{ JSON.stringify(detail?.detail, null, 2) }}</pre><DialogFooter><Button variant="outline" @click="copy(JSON.stringify(detail?.detail, null, 2),'detail')"><Copy/>复制详情</Button></DialogFooter></DialogContent></Dialog>
+    <Dialog :open="!!detail" @update:open="value => { if (!value) detail = null }"><DialogContent class="rewrite-dialog"><DialogHeader><DialogTitle>请求改写详情</DialogTitle><DialogDescription>{{ detail?.time }} · {{ detail?.message }}<template v-if="detail?.detail?.promptSync"> · 提示词：{{ detail.detail.promptSync }}</template></DialogDescription></DialogHeader><pre class="rewrite-content">{{ JSON.stringify(detail?.detail, null, 2) }}</pre><DialogFooter><Button variant="outline" @click="copy(JSON.stringify(detail?.detail, null, 2),'detail')"><Copy/>复制详情</Button></DialogFooter></DialogContent></Dialog>
 
     <Dialog v-model:open="aboutOpen">
       <DialogContent class="about-dialog">
         <DialogHeader><DialogTitle class="sr-only">关于代理</DialogTitle><DialogDescription class="sr-only">版本信息、本地配置与软件更新</DialogDescription></DialogHeader>
-        <div class="about-brand"><BrandMark/><h2>代理</h2><span class="about-version">VERSION {{ version }} <span>·</span> WINDOWS x64</span></div>
+        <div class="about-brand"><BrandMark/><h2>代理</h2><span class="about-version">VERSION {{ version }} <span>·</span> {{ platformLabel }}</span></div>
         <div class="about-stack"><span>Rust</span><span>Tauri 2</span><span>Vue 3</span><span>shadcn-vue</span></div>
         <div class="about-config"><FolderOpen/><div><strong>配置保存在本机</strong><code>{{ settingsPath }}</code></div><Button variant="ghost" size="icon-sm" aria-label="打开配置目录" @click="showConfig"><ArrowUpRight/></Button></div>
         <div v-if="updateInfo && !updateProgress" class="update-message" role="status">{{ updateInfo.message }}</div>
@@ -379,7 +410,7 @@ onBeforeUnmount(() => unlisten?.())
         <p v-if="updateInfo?.available && status.active > 0 && !busy.has('install')" class="update-waiting" role="status"><Info/>还有 {{ status.active }} 个活跃请求，结束后即可安装更新。</p>
         <div class="about-actions">
           <Button variant="outline" @click="openUrl('https://github.com/charliecola/proxy')"><ExternalLink/>GitHub 源码</Button>
-          <Button v-if="updateInfo?.available" :disabled="busy.has('install') || status.active > 0" @click="installUpdate"><LoaderCircle v-if="busy.has('install')" class="spin"/><RefreshCw v-else-if="updateError"/><ArrowDownToLine v-else/>{{ busy.has('install') ? updateStage : status.active > 0 ? '等待请求结束' : updateError ? '重试更新' : '安装更新' }}</Button>
+          <Button v-if="updateInfo?.available" :disabled="busy.has('install') || status.active > 0" @click="installUpdate"><LoaderCircle v-if="busy.has('install')" class="spin"/><RefreshCw v-else-if="updateError"/><ArrowDownToLine v-else/>{{ busy.has('install') ? updateStage : status.active > 0 ? '等待请求结束' : updateError ? '重试更新' : platform === 'macos' ? '打开更新安装包' : '安装更新' }}</Button>
           <Button v-else :disabled="busy.has('update')" @click="checkUpdate"><LoaderCircle v-if="busy.has('update')" class="spin"/><RefreshCw v-else/>{{ busy.has('update') ? '检查中' : '检查更新' }}</Button>
         </div>
         <p class="about-bottom">更新时保留本地 JSON 配置。</p>

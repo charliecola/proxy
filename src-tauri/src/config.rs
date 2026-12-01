@@ -19,8 +19,14 @@ pub struct Profile {
     pub protocol: String,
     pub reasoning: String,
     pub force_model: bool,
+    #[serde(default = "sync_prompt_default")]
+    pub sync_model_prompt: bool,
     pub proxy_url: String,
     pub models: Vec<String>,
+}
+
+fn sync_prompt_default() -> bool {
+    true
 }
 
 impl Default for Profile {
@@ -34,6 +40,7 @@ impl Default for Profile {
             protocol: "responses".into(),
             reasoning: "high".into(),
             force_model: true,
+            sync_model_prompt: sync_prompt_default(),
             proxy_url: String::new(),
             models: vec![],
         }
@@ -172,7 +179,11 @@ pub fn path() -> Result<PathBuf, String> {
 
 pub fn read(path: &Path) -> Result<Settings, String> {
     if !path.exists() {
-        let settings = legacy_settings()?.unwrap_or_default();
+        let settings = if cfg!(windows) {
+            legacy_settings()?.unwrap_or_default()
+        } else {
+            Settings::default()
+        };
         write(path, &settings)?;
         return Ok(settings);
     }
@@ -255,6 +266,7 @@ fn legacy_settings() -> Result<Option<Settings>, String> {
             protocol: p.protocol,
             reasoning: p.reasoning,
             force_model: p.force_model,
+            sync_model_prompt: sync_prompt_default(),
             proxy_url: p.proxy_url,
             models: p.models,
         })
