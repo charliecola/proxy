@@ -1,6 +1,10 @@
 use crate::{
     config::{Profile, Settings, DEFAULT_PORT},
     convert,
+    probe_template::{ProbeInfo, Templates},
+    prompt_updates::OfficialCatalog,
+    prompts::Catalog,
+    speed::{ReplyMeter, SpeedBook, SpeedSnapshot},
 };
 use axum::{
     body::{to_bytes, Body, Bytes},
@@ -17,7 +21,7 @@ use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     convert::Infallible,
     net::SocketAddr,
     sync::{
@@ -30,13 +34,29 @@ use tokio::{net::TcpListener, sync::Mutex as AsyncMutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 pub const CODEX_UA: &str =
-    "Codex Desktop/0.167.1 (Windows 10.0.26300; x86_64) dumb (codex_exec; 0.167.1)";
-pub const CODEX_VERSION: &str = "26.1120.6357";
-const CODEX_HEADERS: [(&str, &str); 4] = [
+    "Codex Desktop/0.173.0-alpha.4.1 (Windows 10.0.26300; x86_64) dumb (Codex Desktop; 26.1123.92249)";
+// Captured from the installed desktop engine against a loopback receiver.
+// These are defaults for other clients; native Codex headers always win.
+const CODEX_HEADERS: [(&str, &str); 3] = [
     ("user-agent", CODEX_UA),
     ("originator", "Codex Desktop"),
-    ("x-codex-app-version", CODEX_VERSION),
-    ("accept-encoding", "identity"),
+    ("accept-encoding", "zstd,gzip"),
+];
+pub(crate) const OBSERVED_HEADERS: [&str; 14] = [
+    "user-agent",
+    "originator",
+    "accept",
+    "accept-encoding",
+    "content-type",
+    "session-id",
+    "thread-id",
+    "x-client-request-id",
+    "x-codex-beta-features",
+    "x-codex-turn-metadata",
+    "x-codex-window-id",
+    "x-codex-installation-id",
+    "x-openai-internal-codex-responses-lite",
+    "x-codex-app-version",
 ];
 const BODY_LIMIT: usize = 16 * 1024 * 1024;
 const LOG_LIMIT: usize = 600;
@@ -97,12 +117,17 @@ struct Requests {
 }
 
 #[derive(Clone)]
-struct Live {
+struct Route {
     profile: Profile,
     client: reqwest::Client,
+    cancel: CancellationToken,
+    prompts: Arc<Catalog>,
+}
+#[derive(Clone)]
+struct Live {
+    route: Route,
     port: u16,
     lan: bool,
-    cancel: CancellationToken,
 }
 struct Server {
     cancel: CancellationToken,
@@ -110,6 +135,8 @@ struct Server {
 }
 
 pub struct Engine {
+    prompt_catalog: OfficialCatalog,
+    probe_templates: Templates,
     live: RwLock<Option<Live>>,
     server: AsyncMutex<Option<Server>>,
     mutation: AsyncMutex<()>,
@@ -117,13 +144,15 @@ pub struct Engine {
     requests: Mutex<Requests>,
     serial: AtomicU64,
     logs: Mutex<VecDeque<LogEntry>>,
-    probes: Mutex<HashMap<String, String>>,
+    speeds: SpeedBook,
     sink: RwLock<Sink>,
 }
 
 impl Engine {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            prompt_catalog: OfficialCatalog::load(),
+            probe_templates: Templates::load(),
             live: RwLock::new(None),
             server: AsyncMutex::new(None),
             mutation: AsyncMutex::new(()),
@@ -131,9 +160,19 @@ impl Engine {
             requests: Mutex::new(Requests::default()),
             serial: AtomicU64::new(0),
             logs: Mutex::new(VecDeque::new()),
-            probes: Mutex::new(HashMap::new()),
+            speeds: SpeedBook::default(),
             sink: RwLock::new(Arc::new(|_| {})),
         })
+    }
+    pub async fn refresh_prompts(&self) {
+        match self.prompt_catalog.refresh().await {
+            Ok(message) => self.log("info", message, None),
+            Err(reason) => self.log(
+                "info",
+                format!("Codex 提示词未更新，继续使用现有模板：{reason}"),
+                None,
+            ),
+        }
     }
     pub fn set_sink(&self, sink: Sink) {
         *self.sink.write().unwrap() = sink;
@@ -161,6 +200,17 @@ impl Engine {
     pub fn logs(&self) -> Vec<LogEntry> {
         self.logs.lock().unwrap().iter().cloned().collect()
     }
+    pub fn profile_speed(&self, profile_id: &str) -> Option<SpeedSnapshot> {
+        self.speeds.snapshot(profile_id)
+    }
+    fn reply_meter(self: &Arc<Self>, profile_id: &str, started: Instant) -> ReplyMeter {
+        let engine = self.clone();
+        let id = profile_id.to_owned();
+        ReplyMeter::new(started, move |sample| {
+            engine.speeds.record(&id, sample);
+            engine.emit(json!({"kind":"speedRecorded","profileId":id}));
+        })
+    }
     pub fn clear_logs(&self) {
         self.logs.lock().unwrap().clear();
         self.emit(json!({"kind":"logsCleared"}));
@@ -185,11 +235,11 @@ impl Engine {
             lan,
             model: live
                 .as_ref()
-                .map(|x| x.profile.model.clone())
+                .map(|x| x.route.profile.model.clone())
                 .unwrap_or_default(),
             profile_id: live
                 .as_ref()
-                .map(|x| x.profile.id.clone())
+                .map(|x| x.route.profile.id.clone())
                 .unwrap_or_default(),
         }
     }
@@ -216,19 +266,33 @@ impl Engine {
         settings.validate()?;
         let profile = settings.selected()?;
         let client = client(&profile)?;
+        let prompts = if profile.protocol == "responses"
+            || profile.force_model && profile.sync_model_prompt
+        {
+            Arc::new(
+                tokio::task::spawn_blocking(Catalog::local)
+                    .await
+                    .map_err(|_| "读取模型模板时任务中断。")?,
+            )
+        } else {
+            Arc::default()
+        };
         let previous = self.live.read().unwrap().clone();
         if self.running.load(Ordering::Relaxed)
             && previous
                 .as_ref()
                 .is_some_and(|x| x.port == settings.port && x.lan == settings.lan)
         {
-            let cancel = previous.unwrap().cancel;
+            let cancel = previous.unwrap().route.cancel;
             *self.live.write().unwrap() = Some(Live {
-                profile,
-                client,
+                route: Route {
+                    profile,
+                    client,
+                    cancel,
+                    prompts,
+                },
                 port: settings.port,
                 lan: settings.lan,
-                cancel,
             });
             self.log("success", "配置已应用，新请求使用当前设置。", None);
             self.emit_status();
@@ -267,7 +331,7 @@ impl Engine {
                             old.port
                         );
                         if let Ok(listener) = TcpListener::bind(&old_address).await {
-                            old.cancel = CancellationToken::new();
+                            old.route.cancel = CancellationToken::new();
                             self.launch(listener, old).await;
                             self.log("info", "监听设置应用失败，已恢复原监听地址。", None);
                         }
@@ -283,11 +347,14 @@ impl Engine {
             let _ = previous.task.await;
         }
         let live = Live {
-            profile,
-            client,
+            route: Route {
+                profile,
+                client,
+                cancel: CancellationToken::new(),
+                prompts,
+            },
             port: settings.port,
             lan: settings.lan,
-            cancel: CancellationToken::new(),
         };
         self.launch(listener, live).await;
         self.log("success", format!("代理已启动 · {address}"), None);
@@ -343,7 +410,7 @@ impl Engine {
         Err(format!("监听 {address} 失败：{error}"))
     }
     async fn launch(self: &Arc<Self>, listener: TcpListener, live: Live) {
-        let cancel = live.cancel.clone();
+        let cancel = live.route.cancel.clone();
         *self.live.write().unwrap() = Some(live);
         let router = Router::new().fallback(relay).with_state(self.clone());
         let shutdown = cancel.clone();
@@ -437,45 +504,155 @@ impl Engine {
             .map_err(|_| "出口 IP 格式无效。")?;
         Ok(value.into())
     }
-    pub async fn probe(self: &Arc<Self>, id: String, prompt: String) -> Result<Value, String> {
-        if !self.running.load(Ordering::Relaxed) {
-            return Err("请先启动代理。".into());
-        }
+    pub async fn probe(
+        self: &Arc<Self>,
+        profile: Profile,
+        id: String,
+        prompt: String,
+    ) -> Result<Value, String> {
+        profile.validate()?;
         if prompt.trim().is_empty() || prompt.chars().count() > 2000 {
             return Err("测试问题不能为空，且不能超过 2000 字。".into());
         }
-        let live = self.live.read().unwrap().clone().ok_or("代理未启动。")?;
-        let token = uuid::Uuid::new_v4().to_string();
-        self.probes
-            .lock()
-            .unwrap()
-            .insert(token.clone(), id.clone());
+        let responses = profile.protocol == "responses";
+        let request = if responses {
+            self.probe_templates.request(&prompt)?
+        } else {
+            let body = json!({"model":profile.model,"stream":true,"messages":[{"role":"user","content":prompt}]});
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .map_err(|_| "无法创建测试请求。")?
+        };
+        // The bundled request and model catalog work without a local Codex installation.
+        let route = Route {
+            client: client(&profile)?,
+            profile,
+            cancel: CancellationToken::new(),
+            prompts: Arc::default(),
+        };
         let began = Instant::now();
-        self.log("info", format!("流式测试问题：{prompt}"), None);
-        let result = async {
-            let local = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(240)).build().map_err(|e| e.to_string())?;
-            let response = local.post(format!("http://127.0.0.1:{}/v1/chat/completions", live.port))
-                .header("x-proxy-probe-id", &token)
-                .json(&json!({"model":live.profile.model,"stream":true,"messages":[{"role":"user","content":prompt}]}))
-                .send().await.map_err(network_error)?;
+        self.log(
+            "info",
+            format!(
+                "测试「{}」· {}：{prompt}",
+                route.profile.name, route.profile.model
+            ),
+            None,
+        );
+        let result = tokio::time::timeout(Duration::from_secs(240), async {
+            let response = forward(self.clone(), route, Origin::Probe(id.clone()), request)
+                .await
+                .map_err(|(_, message)| message)?;
             let status = response.status();
-            if !status.is_success() { let body = limited_body(response, 16384).await?; return Err(upstream_error(status.as_u16(), &body)); }
-            let mut events = response.bytes_stream().eventsource();
-            let mut done = false; let mut finish = false; let mut first_ms: Option<u128> = None; let mut chars = 0;
+            if !status.is_success() {
+                let body = to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                return Err(upstream_error(status.as_u16(), &body));
+            }
+            let mut events = response.into_body().into_data_stream().eventsource();
+            let mut done = false;
+            let mut finish = false;
+            let mut first_ms: Option<u128> = None;
+            let mut chars = 0;
             while let Some(item) = events.next().await {
                 let event = item.map_err(|e| format!("流式解析失败：{e}"))?;
-                if event.data == "[DONE]" { done = true; break; }
-                let value: Value = serde_json::from_str(&event.data).map_err(|_| "流式数据不是有效 JSON。")?;
-                if let Some(error) = value.get("error") { return Err(error["message"].as_str().unwrap_or("上游返回错误。").into()); }
-                if let Some(text) = value.pointer("/choices/0/delta/content").and_then(Value::as_str) {
-                    if !text.is_empty() { first_ms.get_or_insert(began.elapsed().as_millis()); chars += text.chars().count(); self.emit(json!({"kind":"probe","id":id,"phase":"delta","text":text})); }
+                if event.data == "[DONE]" {
+                    done = true;
+                    break;
                 }
-                if value.pointer("/choices/0/finish_reason").is_some_and(|x| !x.is_null()) { finish = true; }
+                let value: Value =
+                    serde_json::from_str(&event.data).map_err(|_| "流式数据不是有效 JSON。")?;
+                if let Some(error) = convert::event_error(&value) {
+                    return Err(error);
+                }
+                if let Some(error) = value.get("error") {
+                    return Err(error["message"].as_str().unwrap_or("上游返回错误。").into());
+                }
+                if responses && value["type"] == "response.incomplete" {
+                    return Err(format!(
+                        "上游回复未完成：{}",
+                        value
+                            .pointer("/response/incomplete_details/reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("未说明原因")
+                    ));
+                }
+                let text = if responses {
+                    matches!(
+                        value["type"].as_str(),
+                        Some("response.output_text.delta" | "response.refusal.delta")
+                    )
+                    .then(|| value["delta"].as_str())
+                    .flatten()
+                } else {
+                    value
+                        .pointer("/choices/0/delta/content")
+                        .and_then(Value::as_str)
+                };
+                if let Some(text) = text {
+                    if !text.is_empty() {
+                        if first_ms.is_none() && !text.trim().is_empty() {
+                            first_ms = Some(began.elapsed().as_millis());
+                        }
+                        chars += text.chars().count();
+                        self.emit(json!({"kind":"probe","id":id,"phase":"delta","text":text}));
+                    }
+                }
+                if responses && value["type"] == "response.completed" {
+                    if value
+                        .pointer("/response/status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s != "completed")
+                    {
+                        return Err("上游未返回成功完成状态。".into());
+                    }
+                    if first_ms.is_none() {
+                        if value
+                            .pointer("/response/output")
+                            .and_then(Value::as_array)
+                            .is_some_and(|items| {
+                                items.iter().any(|item| item["type"] == "function_call")
+                            })
+                        {
+                            return Err(
+                                "上游返回了工具调用，没有测试正文；连通性测试不执行工具。".into()
+                            );
+                        }
+                        let completion = convert::completion(&value["response"]);
+                        for text in [
+                            completion.pointer("/choices/0/message/content"),
+                            completion.pointer("/choices/0/message/refusal"),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        {
+                            first_ms.get_or_insert_with(|| began.elapsed().as_millis());
+                            chars += text.chars().count();
+                            self.emit(json!({"kind":"probe","id":id,"phase":"delta","text":text}));
+                        }
+                    }
+                    done = true;
+                    finish = true;
+                    break;
+                }
+                if value
+                    .pointer("/choices/0/finish_reason")
+                    .is_some_and(|x| !x.is_null())
+                {
+                    finish = true;
+                }
             }
-            if !done || !finish || chars == 0 { return Err("未收到完整正文和流式结束标记。".into()); }
+            if !done || !finish || first_ms.is_none() {
+                return Err("未收到完整正文和流式结束标记。".into());
+            }
             Ok(json!({"firstMs":first_ms,"elapsedMs":began.elapsed().as_millis(),"chars":chars}))
-        }.await;
-        self.probes.lock().unwrap().remove(&token);
+        })
+        .await
+        .unwrap_or_else(|_| Err("流式测试超时（240 秒）。".into()));
         match &result {
             Ok(metrics) => {
                 self.log("success", "流式测试完成，已收到完整结束标记。", None);
@@ -496,6 +673,7 @@ fn client(profile: &Profile) -> Result<reqwest::Client, String> {
         .connect_timeout(Duration::from_secs(25))
         .read_timeout(Duration::from_secs(180))
         .pool_idle_timeout(Duration::from_secs(90))
+        .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none());
     if !profile.proxy_url.is_empty() {
         builder = builder
@@ -541,6 +719,14 @@ fn blocked(name: &str) -> bool {
         || name.starts_with("x-forwarded-")
 }
 
+fn is_codex_request(headers: &HeaderMap) -> bool {
+    headers.get("originator").and_then(|v| v.to_str().ok()) == Some("Codex Desktop")
+        || headers
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("Codex Desktop/"))
+}
+
 fn upstream_headers(profile: &Profile, original: &HeaderMap) -> Result<HeaderMap, String> {
     let mut headers = HeaderMap::new();
     let named: Vec<_> = original
@@ -562,13 +748,66 @@ fn upstream_headers(profile: &Profile, original: &HeaderMap) -> Result<HeaderMap
                 .map_err(|_| "密钥格式无效。")?,
         );
     }
-    for (name, value) in CODEX_HEADERS {
-        headers.insert(
-            HeaderName::from_static(name),
-            HeaderValue::from_static(value),
-        );
+    if !is_codex_request(original) {
+        for (name, value) in CODEX_HEADERS {
+            headers.insert(
+                HeaderName::from_static(name),
+                HeaderValue::from_static(value),
+            );
+        }
     }
     Ok(headers)
+}
+
+fn updated_turn_metadata(
+    raw: &str,
+    model: Option<&Value>,
+    reasoning: Option<&Value>,
+) -> Option<String> {
+    let mut metadata: Value = serde_json::from_str(raw).ok()?;
+    let object = metadata.as_object_mut()?;
+    let mut changed = false;
+    for (key, value) in [("model", model), ("reasoning_effort", reasoning)] {
+        if let (Some(current), Some(value)) = (object.get_mut(key), value) {
+            if current != value {
+                *current = value.clone();
+                changed = true;
+            }
+        }
+    }
+    changed.then(|| metadata.to_string())
+}
+
+fn sync_turn_metadata(
+    headers: &mut HeaderMap,
+    payload: &mut Value,
+    original_model: &Value,
+    original_reasoning: &Value,
+) {
+    let model = payload["model"].clone();
+    let reasoning = payload["reasoning"]["effort"].clone();
+    let model = (model != *original_model).then_some(&model);
+    let reasoning = (reasoning != *original_reasoning).then_some(&reasoning);
+    if model.is_none() && reasoning.is_none() {
+        return;
+    }
+    const KEY: &str = "x-codex-turn-metadata";
+    if let Some(value) = headers
+        .get(KEY)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| updated_turn_metadata(v, model, reasoning))
+        .and_then(|v| HeaderValue::from_str(&v).ok())
+    {
+        headers.insert(KEY, value);
+    }
+    if let Some(value) = payload.pointer_mut("/client_metadata/x-codex-turn-metadata") {
+        if let Some(updated) = value
+            .as_str()
+            .and_then(|v| updated_turn_metadata(v, model, reasoning))
+        {
+            *value = Value::String(updated);
+        }
+    }
 }
 
 fn lan_addresses(port: u16) -> Vec<String> {
@@ -592,20 +831,34 @@ fn lan_addresses(port: u16) -> Vec<String> {
     addresses
 }
 
+enum Origin {
+    Client(SocketAddr),
+    Probe(String),
+}
+
 struct ActiveRequest {
     engine: Arc<Engine>,
-    id: u64,
+    id: Option<u64>,
+    label: String,
     began: Instant,
 }
 impl ActiveRequest {
     fn new(
         engine: Arc<Engine>,
-        peer: SocketAddr,
+        origin: &Origin,
         method: &Method,
         path: &str,
         profile: &Profile,
     ) -> Self {
         let began = Instant::now();
+        let Origin::Client(peer) = origin else {
+            return Self {
+                engine,
+                id: None,
+                label: format!("测试「{}」", profile.name),
+                began,
+            };
+        };
         let id = {
             let mut requests = engine.requests.lock().unwrap();
             requests.total += 1;
@@ -628,10 +881,16 @@ impl ActiveRequest {
             engine.emit_metrics(&requests);
             id
         };
-        Self { engine, id, began }
+        Self {
+            engine,
+            id: Some(id),
+            label: format!("#{id}"),
+            began,
+        }
     }
     fn waiting(&self, model: Option<&str>, stream: bool) {
-        self.engine.update_connection(self.id, |connection| {
+        let Some(id) = self.id else { return };
+        self.engine.update_connection(id, |connection| {
             connection.model = model.map(str::to_owned);
             connection.stream = stream;
             connection.phase = "waiting";
@@ -640,19 +899,16 @@ impl ActiveRequest {
 }
 impl Drop for ActiveRequest {
     fn drop(&mut self) {
+        let Some(id) = self.id else { return };
         {
             let mut requests = self.engine.requests.lock().unwrap();
-            requests.connections.remove(&self.id);
+            requests.connections.remove(&id);
             requests.revision += 1;
             self.engine.emit_metrics(&requests);
         }
         self.engine.log(
             "info",
-            format!(
-                "#{} 连接结束 · {} ms",
-                self.id,
-                self.began.elapsed().as_millis()
-            ),
+            format!("#{} 连接结束 · {} ms", id, self.began.elapsed().as_millis()),
             None,
         );
     }
@@ -671,23 +927,27 @@ async fn relay(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request,
 ) -> Response {
-    match relay_inner(engine, peer, request).await {
+    let route = engine
+        .live
+        .read()
+        .unwrap()
+        .as_ref()
+        .map(|live| live.route.clone());
+    let Some(route) = route else {
+        return error_response(503, "代理未启动。");
+    };
+    match forward(engine, route, Origin::Client(peer), request).await {
         Ok(response) => response,
         Err((status, error)) => error_response(status, error),
     }
 }
 
-async fn relay_inner(
+async fn forward(
     engine: Arc<Engine>,
-    peer: SocketAddr,
+    live: Route,
+    origin: Origin,
     request: Request,
 ) -> Result<Response, (u16, String)> {
-    let live = engine
-        .live
-        .read()
-        .unwrap()
-        .clone()
-        .ok_or((503, "代理未启动。".into()))?;
     let path = request.uri().path().to_owned();
     let expected = match path.as_str() {
         "/v1/models" => Method::GET,
@@ -706,18 +966,23 @@ async fn relay_inner(
             "当前上游使用 Chat Completions，请调用 /v1/chat/completions。".into(),
         ));
     }
-    let guard = ActiveRequest::new(engine.clone(), peer, &expected, &path, &live.profile);
+    let guard = ActiveRequest::new(engine.clone(), &origin, &expected, &path, &live.profile);
     let (parts, body) = request.into_parts();
-    let probe = parts
-        .headers
-        .get("x-proxy-probe-id")
-        .and_then(|x| x.to_str().ok())
-        .and_then(|token| engine.probes.lock().unwrap().remove(token));
+    let probe_info = parts
+        .extensions
+        .get::<ProbeInfo>()
+        .map(|info| info.0.clone());
+    let probe = match origin {
+        Origin::Probe(id) => Some(id),
+        Origin::Client(_) => None,
+    };
     let mut endpoint = path.trim_start_matches("/v1").to_owned();
     let mut headers = upstream_headers(&live.profile, &parts.headers).map_err(|e| (400, e))?;
     let mut payload = Value::Null;
+    let mut outgoing_body = None;
     let mut original_model = Value::Null;
     let mut original_reasoning = Value::Null;
+    let mut prompt_sync = None;
     let mut converted = false;
     let mut stream = false;
     let mut include_usage = false;
@@ -730,13 +995,29 @@ async fn relay_inner(
         if !payload.is_object() {
             return Err((400, "请求正文必须是 JSON 对象。".into()));
         }
+        let original_payload = payload.clone();
         original_model = payload["model"].clone();
         original_reasoning = if path.ends_with("responses") {
             payload["reasoning"]["effort"].clone()
         } else {
             payload["reasoning_effort"].clone()
         };
-        if live.profile.force_model || payload["model"].is_null() {
+        // A probe always tests the selected model, even when client traffic follows its own model.
+        if live.profile.force_model || probe.is_some() || payload["model"].is_null() {
+            if live.profile.force_model || probe.is_some() {
+                prompt_sync = Some(match original_model.as_str() {
+                    _ if !live.profile.sync_model_prompt => "同步已关闭".to_owned(),
+                    None | Some("") => "保留原文：客户端未指定模型".to_owned(),
+                    Some(source) if source == live.profile.model => "模型未切换".to_owned(),
+                    Some(source) => live.prompts.rewrite(
+                        &engine.prompt_catalog,
+                        source,
+                        &live.profile.model,
+                        path == "/v1/responses",
+                        &mut payload,
+                    ),
+                });
+            }
             payload["model"] = json!(live.profile.model);
         }
         stream = payload["stream"].as_bool() == Some(true);
@@ -756,42 +1037,51 @@ async fn relay_inner(
                 payload["reasoning_effort"] = json!(live.profile.reasoning);
             }
         }
-        if live.profile.protocol == "responses" {
-            if payload["stream"].is_null() {
-                payload["stream"] = json!(true);
-            }
-            if payload["store"].is_null() {
-                payload["store"] = json!(false);
-            }
+        if path == "/v1/responses" {
+            sync_turn_metadata(
+                &mut headers,
+                &mut payload,
+                &original_model,
+                &original_reasoning,
+            );
         }
-        headers.insert("content-type", HeaderValue::from_static("application/json"));
-        if payload["stream"] == true {
+        if converted || !headers.contains_key("content-type") {
+            headers.insert("content-type", HeaderValue::from_static("application/json"));
+        }
+        if converted {
             headers.insert("accept", HeaderValue::from_static("text/event-stream"));
         }
+        outgoing_body = Some(if payload == original_payload {
+            bytes
+        } else {
+            Bytes::from(payload.to_string())
+        });
     }
-    let changes: Vec<Value> = CODEX_HEADERS.into_iter().map(|(name, _)| {
+    let changes: Vec<Value> = OBSERVED_HEADERS.into_iter().filter(|name| {
+        parts.headers.contains_key(*name) || headers.contains_key(*name)
+    }).map(|name| {
         let before = parts.headers.get(name).and_then(|x|x.to_str().ok());
         json!({"name":name,"before":before,"after":headers.get(name).and_then(|x|x.to_str().ok())})
     }).collect();
     let mut target = url::Url::parse(&live.profile.endpoint(&endpoint))
         .map_err(|_| (400, "目标地址无效。".into()))?;
     target.set_query(parts.uri.query());
-    let detail = json!({"profileId":live.profile.id,"path":path,"target":target.as_str(),"headers":changes,"model":{"before":original_model,"after":payload["model"]},
+    let detail = json!({"profileId":live.profile.id,"path":path,"target":target.as_str(),"headers":changes,"model":{"before":original_model,"after":payload["model"]},"promptSync":prompt_sync,
         "reasoning":{"before":original_reasoning,"after":if live.profile.protocol == "responses" {payload["reasoning"]["effort"].clone()}else{payload["reasoning_effort"].clone()}},"converted":converted});
     engine.log(
         "info",
-        format!("#{} {} {}", guard.id, expected, path),
+        format!("{} {} {}", guard.label, expected, path),
         Some(detail.clone()),
     );
     if let Some(id) = &probe {
-        engine.emit(json!({"kind":"probe","id":id,"phase":"request","text":serde_json::to_string_pretty(&json!({"rewrite":detail,"body":payload})).unwrap_or_default()}));
+        engine.emit(json!({"kind":"probe","id":id,"phase":"request","text":serde_json::to_string_pretty(&json!({"template":probe_info,"rewrite":detail,"body":payload})).unwrap_or_default()}));
     }
     let mut outgoing = live
         .client
         .request(expected, target.as_str())
         .headers(headers);
-    if !payload.is_null() {
-        outgoing = outgoing.body(payload.to_string());
+    if let Some(body) = outgoing_body {
+        outgoing = outgoing.body(body);
     }
     guard.waiting(
         payload["model"].as_str(),
@@ -808,6 +1098,7 @@ async fn relay_inner(
             include_usage,
         ));
     }
+    let upstream_started = Instant::now();
     let response = tokio::select! {
         _ = live.cancel.cancelled() => return Err((503,"代理已停止。".into())),
         response = outgoing.send() => response.map_err(|e|(502,network_error(e)))?
@@ -821,8 +1112,8 @@ async fn relay_inner(
             "error"
         },
         format!(
-            "#{} 上游 HTTP {} · {} ms",
-            guard.id,
+            "{} 上游 HTTP {} · {} ms",
+            guard.label,
             status.as_u16(),
             guard.began.elapsed().as_millis()
         ),
@@ -832,6 +1123,7 @@ async fn relay_inner(
     if converted && status.is_success() {
         let events = raw_stream(response, engine.clone(), probe.clone(), guard.id).eventsource();
         futures_util::pin_mut!(events);
+        let mut meter = engine.reply_meter(&live.profile.id, upstream_started);
         let mut completed = None;
         loop {
             let next = tokio::select! { _ = live.cancel.cancelled() => return Err((503,"代理已停止。".into())), next = events.next() => next };
@@ -845,6 +1137,7 @@ async fn relay_inner(
             if let Some(error) = convert::event_error(&value) {
                 return Err((502, error));
             }
+            meter.observe(&value);
             if value["type"] == "response.completed" || value["type"] == "response.incomplete" {
                 completed = Some(value["response"].clone());
                 break;
@@ -860,12 +1153,38 @@ async fn relay_inner(
             builder = builder.header(name, value);
         }
     }
+    let observer = (status.is_success() && !payload.is_null()).then(|| {
+        let content_type = response_headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .map(str::trim);
+        let is_sse = match content_type {
+            Some(s) if s.eq_ignore_ascii_case("text/event-stream") => true,
+            Some(s) if s.eq_ignore_ascii_case("application/json") => false,
+            _ => payload["stream"] == true,
+        };
+        engine
+            .reply_meter(&live.profile.id, upstream_started)
+            .passthrough(is_sse)
+    });
     let source = raw_stream(response, engine, probe, guard.id);
     let stream = async_stream::stream! {
         let _guard = guard; futures_util::pin_mut!(source);
+        let mut observer = observer;
         loop {
             let next = tokio::select! { _ = live.cancel.cancelled() => break, next = source.next() => next };
-            match next { Some(value) => yield value, None => break }
+            match next {
+                Some(Ok(bytes)) => {
+                    if let Some(observer) = &mut observer { observer.feed(&bytes); }
+                    yield Ok(bytes)
+                }
+                Some(Err(error)) => { yield Err(error); break }
+                None => {
+                    if let Some(observer) = observer { observer.eof(); }
+                    break
+                }
+            }
         }
     };
     builder
@@ -875,7 +1194,7 @@ async fn relay_inner(
 
 fn converted_stream(
     outgoing: reqwest::RequestBuilder,
-    live: Live,
+    live: Route,
     engine: Arc<Engine>,
     probe: Option<String>,
     guard: ActiveRequest,
@@ -884,12 +1203,13 @@ fn converted_stream(
 ) -> Response {
     let events = async_stream::stream! {
         let _guard = guard;
+        let upstream_started = Instant::now();
         let response = tokio::select! {
             _ = live.cancel.cancelled() => { yield Ok::<Event,Infallible>(sse_error("代理已停止。")); return; },
             value = outgoing.send() => match value { Ok(response) => response, Err(error) => { yield Ok(sse_error(&network_error(error))); return; } }
         };
         let status = response.status(); emit_response_headers(&engine,&probe,status.as_u16(),response.headers());
-        engine.log(if status.is_success(){"success"}else{"error"},format!("#{} 上游 HTTP {}",_guard.id,status.as_u16()),None);
+        engine.log(if status.is_success(){"success"}else{"error"},format!("{} 上游 HTTP {}",_guard.label,status.as_u16()),None);
         if !status.is_success() {
             let source = raw_stream(response,engine.clone(),probe.clone(),_guard.id); futures_util::pin_mut!(source);
             let mut bytes = Vec::new();
@@ -898,6 +1218,7 @@ fn converted_stream(
         }
         let source = raw_stream(response,engine.clone(),probe,_guard.id).eventsource(); futures_util::pin_mut!(source);
         let mut converter = convert::ChatStream::new(&model,include_usage);
+        let mut meter = engine.reply_meter(&live.profile.id, upstream_started);
         loop {
             let next = tokio::select! { _ = live.cancel.cancelled() => { yield Ok(sse_error("代理已停止。")); return; }, next = source.next() => next };
             let Some(item) = next else { break };
@@ -905,10 +1226,13 @@ fn converted_stream(
             if event.data == "[DONE]" { continue; }
             let value: Value = match serde_json::from_str(&event.data) { Ok(value)=>value,Err(_)=>{yield Ok(sse_error("上游返回无效的流式 JSON。"));return;} };
             match converter.consume(&value) {
-                Ok(chunks) => { for chunk in chunks { yield Ok(Event::default().data(chunk)); } }
+                Ok(chunks) => {
+                    meter.observe(&value);
+                    for chunk in chunks { yield Ok(Event::default().data(chunk)); }
+                }
                 Err(error) => { yield Ok(sse_error(&error)); return; }
             }
-            if converter.completed { engine.log("success",format!("#{} 流式输出完整结束",_guard.id),None); return; }
+            if converter.completed { engine.log("success",format!("{} 流式输出完整结束",_guard.label),None); return; }
         }
         if !converter.completed { yield Ok(sse_error("上游在完整响应前中断。")); }
     };
@@ -946,7 +1270,7 @@ fn raw_stream(
     response: reqwest::Response,
     engine: Arc<Engine>,
     probe: Option<String>,
-    request_id: u64,
+    request_id: Option<u64>,
 ) -> impl Stream<Item = Result<Bytes, reqwest::Error>> + Send {
     async_stream::stream! {
         let success = response.status().is_success();
@@ -956,9 +1280,9 @@ fn raw_stream(
         while let Some(item) = source.next().await {
             if !received && item.as_ref().is_ok_and(|bytes| !bytes.is_empty()) {
                 received = true;
-                engine.update_connection(request_id, |connection| {
+                if let Some(id) = request_id { engine.update_connection(id, |connection| {
                     connection.phase = if success && connection.stream { "streaming" } else { "responding" };
-                });
+                }); }
             }
             if let (Some(id), Ok(bytes)) = (&probe,&item) {
                 if !truncated {

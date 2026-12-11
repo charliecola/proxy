@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, watch } from 'vue'
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { openPath, openUrl } from '@tauri-apps/plugin-opener'
+import { useWindowSize } from '@vueuse/core'
 import { ProgressIndicator, ProgressRoot } from 'reka-ui'
-import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Check, CheckCheck, ChevronDown, ChevronRight, CircleHelp, Copy, ExternalLink, FolderOpen, Globe, Info, Link2, LoaderCircle, Maximize2, Minus, Moon, Network, Play, Plus, Radio, RefreshCw, Save, Settings2, ShieldCheck, SlidersHorizontal, Square, Sun, Terminal, Trash2, X, MessageSquareText } from '@lucide/vue'
+import { Activity, ArrowDownToLine, ArrowRight, ArrowUpRight, Check, CheckCheck, ChevronDown, ChevronRight, CircleHelp, Copy, ExternalLink, FolderOpen, Globe, GripVertical, Info, Link2, LoaderCircle, Maximize2, MessageSquareText, Minus, Moon, Network, PanelLeftClose, PanelLeftOpen, Play, Radio, RefreshCw, Save, Settings2, ShieldCheck, SlidersHorizontal, Square, Sun, Terminal, Trash2, X } from '@lucide/vue'
+import AddProfileDialog from '@/components/AddProfileDialog.vue'
 import BrandMark from '@/components/BrandMark.vue'
+import PanelDivider from '@/components/PanelDivider.vue'
+import ProfileSpeed from '@/components/ProfileSpeed.vue'
 import StartupScreen from '@/components/StartupScreen.vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -22,8 +26,45 @@ import type { Bootstrap, EngineEvent, HeaderPreset, LogEntry, ProbeMetrics, Prof
 const settings = ref<Settings | null>(null)
 const DEFAULT_PORT = 18765
 const LOG_LIMIT = 600
+const LAYOUT_KEY = 'proxy:panel-layout'
+const LEFT_MIN = 168
+const LEFT_MAX = 340
+const RIGHT_MIN = 264
+const RIGHT_MAX = 540
+const COLLAPSED_WIDTH = 60
+const CENTER_MIN = 380
+// Reserve space for the main gutter, its scrollbar, and the gap between the cards.
+const LAYOUT_GUTTER = 84
+const { width: windowWidth } = useWindowSize()
+
+function readPanelLayout() {
+  const defaults = { leftWidth: 216, rightWidth: 360, leftCollapsed: false }
+  try {
+    const stored = JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? '{}')
+    return {
+      leftWidth: Number.isFinite(stored.leftWidth) ? stored.leftWidth : defaults.leftWidth,
+      rightWidth: Number.isFinite(stored.rightWidth) ? stored.rightWidth : defaults.rightWidth,
+      leftCollapsed: stored.leftCollapsed === true,
+    }
+  } catch { return defaults }
+}
+
+const panels = reactive(readPanelLayout())
+const leftMax = computed(() => Math.max(LEFT_MIN, Math.min(LEFT_MAX, windowWidth.value - LAYOUT_GUTTER - CENTER_MIN - RIGHT_MIN)))
+const leftWidth = computed(() => panels.leftCollapsed ? COLLAPSED_WIDTH : Math.min(leftMax.value, Math.max(LEFT_MIN, panels.leftWidth)))
+const rightMax = computed(() => Math.max(RIGHT_MIN, Math.min(RIGHT_MAX, windowWidth.value - leftWidth.value - LAYOUT_GUTTER - CENTER_MIN)))
+const rightWidth = computed(() => Math.min(rightMax.value, Math.max(RIGHT_MIN, panels.rightWidth)))
+function rememberPanels() {
+  try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(panels)) } catch { /* Layout can still be changed during this session. */ }
+}
+function toggleSidebar() {
+  panels.leftCollapsed = !panels.leftCollapsed
+  rememberPanels()
+}
+
 const status = ref<Status>({ running: false, active: 0, total: 0, revision: 0, connections: [], port: DEFAULT_PORT, local: '', lan: [], model: '', profileId: '' })
 const connectionsOpen = ref(false)
+const speedRevision = ref(0)
 const connectionNow = ref(Date.now())
 const connectionPhases = { receiving: '接收请求', waiting: '等待上游', streaming: '流式返回', responding: '接收响应' }
 const logs = ref<LogEntry[]>([])
@@ -37,6 +78,9 @@ const theme = ref<'light' | 'dark'>('light')
 const page = ref<'console' | 'logs'>('console')
 const busy = ref(new Set<string>())
 const notice = ref<{ message: string; error: boolean } | null>(null)
+let noticeTimer: number | undefined
+const draggedProfileId = ref<string | null>(null)
+const dropTarget = ref<{ id: string; after: boolean } | null>(null)
 const aboutOpen = ref(false)
 const headersOpen = ref(false)
 const headerPreset = ref<HeaderPreset[]>([])
@@ -58,9 +102,18 @@ const updatePercent = computed(() => {
 const updateStage = computed(() => updateError.value ? '更新失败' : updateProgress.value ? updatePhases[updateProgress.value.phase] : '')
 const testOpen = ref(false)
 const testTab = ref('answer')
-const test = ref({ id: '', prompt: '上海今天天气怎么样？如果你无法查询实时天气，请直接说明，不要编造天气数据。', answer: '', raw: '', request: '', state: 'idle' as 'idle' | 'running' | 'done' | 'error', error: '', metrics: null as ProbeMetrics | null })
+function newTest() {
+  return { id: '', profileId: '', profileName: '', model: '', prompt: '上海今天天气怎么样？如果你无法查询实时天气，请直接说明，不要编造天气数据。', answer: '', raw: '', request: '', state: 'idle' as 'idle' | 'running' | 'done' | 'error', error: '', metrics: null as ProbeMetrics | null }
+}
+const test = ref(newTest())
+const testCharsPerSecond = computed(() => {
+  const metrics = test.value.metrics
+  return metrics && metrics.elapsedMs > 0 ? (metrics.chars * 1000 / metrics.elapsedMs).toFixed(1) : '—'
+})
+const runningTests = shallowReactive(new Map<string, ReturnType<typeof newTest>>())
 let unlisten: UnlistenFn | undefined
 const profile = computed(() => settings.value?.profiles.find(p => p.id === settings.value?.selectedId))
+const selectedTest = computed(() => [...runningTests.values()].find(run => run.profileId === profile.value?.id))
 const changing = computed(() => busy.value.has('apply') || busy.value.has('toggle'))
 function stamp() { return settings.value ? JSON.stringify({ ...settings.value, theme: undefined }) : '' }
 const dirty = computed(() => booted.value && stamp() !== savedStamp.value)
@@ -79,11 +132,25 @@ const recentRequest = computed(() => {
   }
   return null
 })
+const headerRows = computed(() => recentRequest.value?.headers ?? headerPreset.value.map(header => ({ name: header.name, before: null, after: header.value })))
+const headerPreview = computed(() => headerPreset.value.map(header => ({
+  name: header.name,
+  value: recentRequest.value ? recentRequest.value.headers.find(item => item.name === header.name)?.after ?? '未发送' : header.value,
+})))
 const editorDisabled = computed(() => changing.value || busy.value.has('save'))
 
 function plain<T>(value: T): T { return JSON.parse(JSON.stringify(value)) as T }
 function errorText(error: unknown) { return typeof error === 'string' ? error : error instanceof Error ? error.message : String(error) }
-function notify(message: string, error = false) { notice.value = { message, error } }
+function dismissNotice() {
+  window.clearTimeout(noticeTimer)
+  noticeTimer = undefined
+  notice.value = null
+}
+function notify(message: string, error = false) {
+  window.clearTimeout(noticeTimer)
+  notice.value = { message, error }
+  noticeTimer = window.setTimeout(dismissNotice, error ? 6500 : 3500)
+}
 async function run(key: string, operation: () => Promise<void>) {
   if (busy.value.has(key)) return
   busy.value.add(key)
@@ -112,10 +179,68 @@ async function toggle() {
 }
 function changePort(value: unknown) { if (settings.value) settings.value.port = Number(value) }
 function selectProfile(id: string) { if (!changing.value && settings.value) { settings.value.selectedId = id; ip.value = '' } }
-function addProfile() {
-  if (!settings.value) return
-  const item: Profile = { id: crypto.randomUUID(), name: '新中转', baseUrl: 'https://api.xingchiapi.com/v1', apiKey: '', model: 'gpt-6.1-sol', protocol: 'responses', reasoning: 'high', forceModel: true, proxyUrl: '', models: [] }
-  settings.value.profiles.push(item); settings.value.selectedId = item.id; page.value = 'console'
+function addProfile(item: Profile) {
+  if (!settings.value || editorDisabled.value) return
+  settings.value.profiles.push(item)
+  selectProfile(item.id)
+  page.value = 'console'
+}
+function reorderProfile(id: string, target: string, after: boolean) {
+  if (!settings.value || editorDisabled.value || id === target) return
+  const profiles = settings.value.profiles
+  const from = profiles.findIndex(item => item.id === id)
+  const to = profiles.findIndex(item => item.id === target)
+  if (from < 0 || to < 0) return
+  const index = to + Number(after) - Number(from < to)
+  if (index === from) return
+  const item = profiles.splice(from, 1)[0]!
+  profiles.splice(index, 0, item)
+}
+function moveProfileBy(id: string, step: -1 | 1) {
+  const profiles = settings.value?.profiles
+  if (!profiles) return
+  const index = profiles.findIndex(item => item.id === id)
+  const neighbor = profiles[index + step]
+  if (index >= 0 && neighbor) reorderProfile(id, neighbor.id, step > 0)
+}
+function startProfileDrag(event: DragEvent, id: string) {
+  const transfer = event.dataTransfer
+  if (!transfer || editorDisabled.value) { event.preventDefault(); return }
+  const grip = event.currentTarget as HTMLElement
+  const row = grip.closest<HTMLElement>('.profile-row')
+  if (row) {
+    const bounds = row.getBoundingClientRect()
+    transfer.setDragImage(row, event.clientX - bounds.left, event.clientY - bounds.top)
+  }
+  transfer.setData('text/plain', id)
+  transfer.effectAllowed = 'move'
+  draggedProfileId.value = id
+}
+function updateProfileDrop(event: DragEvent, id: string) {
+  if (!draggedProfileId.value || editorDisabled.value) return
+  if (draggedProfileId.value === id) { dropTarget.value = null; return }
+  event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+  const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  const after = event.clientY >= bounds.top + bounds.height / 2
+  if (dropTarget.value?.id !== id || dropTarget.value.after !== after) dropTarget.value = { id, after }
+}
+function leaveProfileDrop(event: DragEvent, id: string) {
+  const row = event.currentTarget as HTMLElement
+  if (event.relatedTarget instanceof Node && row.contains(event.relatedTarget)) return
+  if (dropTarget.value?.id === id) dropTarget.value = null
+}
+function endProfileDrag() {
+  draggedProfileId.value = null
+  dropTarget.value = null
+}
+function dropProfile(event: DragEvent, id: string) {
+  const from = draggedProfileId.value
+  if (!from) return
+  event.preventDefault()
+  const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  reorderProfile(from, id, event.clientY >= bounds.top + bounds.height / 2)
+  endProfileDrag()
 }
 function deleteProfile() {
   if (!settings.value || !profile.value || settings.value.profiles.length < 2) return
@@ -146,14 +271,19 @@ async function copy(value: string, key: string) {
 }
 async function clearLogs() { await run('clear', async () => { await invoke('clear_logs'); logs.value = [] }) }
 async function startTest() {
-  if (!status.value.running) { notify('请先启动并应用代理配置。', true); return }
-  if (test.value.state === 'running') { testOpen.value = true; return }
-  Object.assign(test.value, { id: crypto.randomUUID(), answer: '', raw: '', request: '', state: 'running', error: '', metrics: null })
+  if (!profile.value) return
+  if (selectedTest.value) { test.value = selectedTest.value; testOpen.value = true; return }
+  const selected = plain(profile.value)
+  const current = reactive(newTest())
+  Object.assign(current, { id: crypto.randomUUID(), profileId: selected.id, profileName: selected.name, model: selected.model, prompt: test.value.prompt, state: 'running' })
+  runningTests.set(current.id, current)
+  test.value = current
   testOpen.value = true; testTab.value = 'answer'
   try {
-    const metrics = await invoke<ProbeMetrics>('probe_stream', { id: test.value.id, prompt: test.value.prompt })
-    test.value.metrics = metrics; test.value.state = 'done'
-  } catch (error) { test.value.error = errorText(error); test.value.state = 'error' }
+    current.metrics = await invoke<ProbeMetrics>('probe_stream', { profile: selected, id: current.id, prompt: current.prompt })
+    current.state = 'done'
+  } catch (error) { current.error = errorText(error); current.state = 'error' }
+  finally { runningTests.delete(current.id) }
 }
 function updateStatus(next: Status) {
   const { active, total, revision, connections } = status.value
@@ -166,6 +296,9 @@ function connectionDuration(startedAt: number) {
 }
 function receive(event: EngineEvent) {
   if (event.kind === 'status') updateStatus(event.status)
+  else if (event.kind === 'speedRecorded') {
+    if (event.profileId === profile.value?.id) speedRevision.value++
+  }
   else if (event.kind === 'metrics') {
     if (event.revision < status.value.revision) return
     const { kind, ...metrics } = event
@@ -173,12 +306,12 @@ function receive(event: EngineEvent) {
   }
   else if (event.kind === 'log') { logs.value.push(event.entry); if (logs.value.length > LOG_LIMIT) logs.value.splice(0, logs.value.length - LOG_LIMIT) }
   else if (event.kind === 'logsCleared') logs.value = []
-  else if (event.kind === 'probe' && event.id === test.value.id) {
-    if (event.phase === 'delta') test.value.answer += event.text ?? ''
-    if (event.phase === 'raw') test.value.raw += event.text ?? ''
-    if (event.phase === 'request') test.value.request = event.text ?? ''
-    if (event.phase === 'complete') { test.value.state = 'done'; test.value.metrics = event.metrics ?? null }
-    if (event.phase === 'error') { test.value.state = 'error'; test.value.error = event.text ?? '测试失败。' }
+  else if (event.kind === 'probe') {
+    const current = runningTests.get(event.id) ?? (test.value.id === event.id ? test.value : undefined)
+    if (!current) return
+    if (event.phase === 'delta') current.answer += event.text ?? ''
+    if (event.phase === 'raw') current.raw += event.text ?? ''
+    if (event.phase === 'request') current.request = event.text ?? ''
   }
 }
 async function switchTheme(event: MouseEvent) {
@@ -249,7 +382,10 @@ watch(() => connectionsOpen.value && page.value === 'console' && status.value.ac
   const timer = window.setInterval(() => { connectionNow.value = Date.now() }, 1000)
   onCleanup(() => window.clearInterval(timer))
 })
-onBeforeUnmount(() => unlisten?.())
+onBeforeUnmount(() => {
+  dismissNotice()
+  unlisten?.()
+})
 </script>
 
 <template>
@@ -260,7 +396,9 @@ onBeforeUnmount(() => unlisten?.())
 
     <div v-if="startupError" class="startup-error"><BrandMark/><h1>暂时无法打开工作空间</h1><p>{{ startupError }}</p><Button @click="windowAction('close')">关闭窗口</Button></div>
 
-    <div v-if="settings && profile" class="app-shell" :class="{ 'shell-ready': introDone }">
+    <div v-if="settings && profile" class="app-shell"
+      :class="{ 'shell-ready': introDone, 'left-collapsed': panels.leftCollapsed }"
+      :style="{ '--sidebar-width': leftWidth + 'px', '--rules-width': rightWidth + 'px' }">
       <header class="titlebar" @mousedown="dragWindow" @dblclick="windowAction('maximize')">
         <div class="titlebar-brand"><BrandMark/><span>代理</span><span class="titlebar-version">v{{ version }}</span></div>
         <div class="titlebar-workspace">
@@ -277,15 +415,47 @@ onBeforeUnmount(() => unlisten?.())
         </div>
       </header>
 
-      <aside class="sidebar">
-        <div class="sidebar-section-label">工作空间</div>
-        <button class="nav-link" :class="{ active: page === 'console' }" @click="page = 'console'"><SlidersHorizontal/><span>代理控制台</span><ChevronRight/></button>
-        <button class="nav-link" :class="{ active: page === 'logs' }" @click="page = 'logs'"><Terminal/><span>运行日志</span><span class="nav-counter">{{ logs.length }}</span></button>
-        <div class="sidebar-profile-header"><span class="sidebar-section-label">中转站</span><Tooltip><TooltipTrigger as-child><Button variant="ghost" size="icon-sm" :disabled="editorDisabled" aria-label="新增中转" @click="addProfile"><Plus/></Button></TooltipTrigger><TooltipContent>新增中转配置</TooltipContent></Tooltip></div>
-        <div class="profile-list">
-          <button v-for="item in settings.profiles" :key="item.id" class="profile-link" :class="{ selected: item.id === settings.selectedId }" :disabled="editorDisabled" @click="selectProfile(item.id); page = 'console'"><span class="profile-avatar">{{ item.name.slice(0, 1) }}</span><span class="profile-name">{{ item.name }}<small>{{ item.protocol === 'responses' ? 'Responses API' : 'Chat Completions' }}</small></span><span v-if="status.running && status.profileId === item.id" class="live-dot"/><Check v-else-if="item.id === settings.selectedId" class="profile-check"/></button>
+      <aside id="profile-sidebar" class="sidebar" aria-label="工作空间">
+        <div class="sidebar-heading">
+          <span class="sidebar-section-label">工作空间</span>
+          <Button class="panel-toggle" variant="ghost" size="icon-sm"
+            :title="panels.leftCollapsed ? '展开左栏' : '收起左栏'" :aria-label="panels.leftCollapsed ? '展开左栏' : '收起左栏'"
+            :aria-expanded="!panels.leftCollapsed" aria-controls="profile-sidebar" @click="toggleSidebar">
+            <PanelLeftOpen v-if="panels.leftCollapsed"/><PanelLeftClose v-else/>
+          </Button>
         </div>
-        <div class="sidebar-bottom"><button class="nav-link about-link" @click="aboutOpen = true"><CircleHelp/><span>关于与更新</span><ArrowUpRight/></button></div>
+        <button class="nav-link" :class="{ active: page === 'console' }" aria-label="代理控制台"
+          :title="panels.leftCollapsed ? '代理控制台' : undefined" @click="page = 'console'"><SlidersHorizontal/><span>代理控制台</span><ChevronRight/></button>
+        <button class="nav-link" :class="{ active: page === 'logs' }" aria-label="运行日志"
+          :title="panels.leftCollapsed ? '运行日志' : undefined" @click="page = 'logs'"><Terminal/><span>运行日志</span><span class="nav-counter">{{ logs.length }}</span></button>
+        <div class="sidebar-profile-header">
+          <span class="sidebar-section-label">中转站</span>
+          <AddProfileDialog :profiles="settings.profiles" :disabled="editorDisabled" @add="addProfile"/>
+        </div>
+        <div class="profile-list">
+          <div v-for="item in settings.profiles" :key="item.id" class="profile-row"
+            :class="{
+              sortable: settings.profiles.length > 1 && !panels.leftCollapsed,
+              'drag-source': item.id === draggedProfileId,
+              'drop-before': dropTarget?.id === item.id && !dropTarget.after,
+              'drop-after': dropTarget?.id === item.id && dropTarget.after,
+            }" @dragover="updateProfileDrop($event, item.id)" @dragleave="leaveProfileDrop($event, item.id)" @drop="dropProfile($event, item.id)">
+            <button class="profile-link" :class="{ selected: item.id === settings.selectedId }" :aria-label="item.name" :title="item.name"
+              :disabled="editorDisabled" @click="selectProfile(item.id); page = 'console'">
+              <span class="profile-avatar" aria-hidden="true">{{ Array.from(item.name.trim())[0] || '·' }}</span>
+              <span class="profile-name">{{ item.name }}<small>{{ item.protocol === 'responses' ? 'Responses API' : 'Chat Completions' }}</small></span>
+              <span v-if="status.running && status.profileId === item.id" class="live-dot"/><Check v-else-if="item.id === settings.selectedId" class="profile-check"/>
+            </button>
+            <button v-if="settings.profiles.length > 1 && !panels.leftCollapsed" type="button" class="profile-grip"
+              :aria-label="'调整「' + item.name + '」的顺序'" title="拖动排序，或按 ↑ / ↓ 移动" :disabled="editorDisabled"
+              :draggable="!editorDisabled" @dragstart="startProfileDrag($event, item.id)" @dragend="endProfileDrag"
+              @keydown.up.prevent="moveProfileBy(item.id, -1)" @keydown.down.prevent="moveProfileBy(item.id, 1)"><GripVertical/></button>
+          </div>
+        </div>
+        <div class="sidebar-bottom"><button class="nav-link about-link" aria-label="关于与更新"
+          :title="panels.leftCollapsed ? '关于与更新' : undefined" @click="aboutOpen = true"><CircleHelp/><span>关于与更新</span><ArrowUpRight/></button></div>
+        <PanelDivider v-if="!panels.leftCollapsed" side="left" label="拖动调整左栏宽度" :width="leftWidth"
+          :min="LEFT_MIN" :max="leftMax" @resize="panels.leftWidth = $event" @commit="rememberPanels"/>
       </aside>
 
       <main class="main-content">
@@ -320,7 +490,6 @@ onBeforeUnmount(() => unlisten?.())
                 <Button class="launch-button" :class="{ 'stop-button': status.running }" :disabled="editorDisabled" @click="toggle"><LoaderCircle v-if="changing" class="spin"/><Square v-else-if="status.running" class="stop-symbol"/><Play v-else class="play-symbol"/>{{ changing ? '处理中' : status.running ? '停止代理' : '启动代理' }}</Button>
                 <Button variant="outline" :disabled="editorDisabled" @click="apply"><LoaderCircle v-if="busy.has('apply')" class="spin"/><Check v-else/>应用</Button>
                 <Button variant="outline" :disabled="editorDisabled" @click="save"><LoaderCircle v-if="busy.has('save')" class="spin"/><Save v-else/>仅保存</Button>
-                <Button variant="outline" :disabled="!status.running || editorDisabled" @click="startTest"><LoaderCircle v-if="test.state === 'running'" class="spin"/><MessageSquareText v-else/>测试流式回复</Button>
               </div>
               <span class="apply-hint">应用会同时保存配置</span>
             </div>
@@ -328,17 +497,31 @@ onBeforeUnmount(() => unlisten?.())
 
           <div class="editor-grid">
             <section class="surface provider-card">
-              <div class="section-heading"><span class="section-icon"><Link2/></span><div><h2>中转配置</h2></div><Tooltip><TooltipTrigger as-child><Button class="delete-profile" variant="ghost" size="icon-sm" aria-label="删除当前中转" :disabled="settings.profiles.length < 2 || editorDisabled" @click="deleteOpen = true"><Trash2/></Button></TooltipTrigger><TooltipContent>删除当前中转</TooltipContent></Tooltip></div>
+              <div class="section-heading provider-heading">
+                <span class="section-icon"><Link2/></span><h2>中转配置</h2>
+                <Button class="probe-action" variant="outline" size="sm" @click="startTest"><LoaderCircle v-if="selectedTest" class="spin"/><MessageSquareText v-else/>{{ selectedTest ? '查看测试' : '测试流式回复' }}</Button>
+                <Tooltip><TooltipTrigger as-child><Button class="delete-profile" variant="ghost" size="icon-sm" aria-label="删除当前中转" :disabled="settings.profiles.length < 2 || editorDisabled" @click="deleteOpen = true"><Trash2/></Button></TooltipTrigger><TooltipContent>删除当前中转</TooltipContent></Tooltip>
+              </div>
               <div class="field-row two-columns"><div class="field"><Label for="profile-name">配置名称</Label><Input id="profile-name" v-model="profile.name" :disabled="editorDisabled" placeholder="为中转站起个名字"/></div><div class="field"><Label>上游接口</Label><Select v-model="profile.protocol" :disabled="editorDisabled"><SelectTrigger class="full-width" aria-label="上游接口"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="responses">Responses</SelectItem><SelectItem value="chat">Chat Completions</SelectItem></SelectContent></Select></div></div>
               <div class="field"><Label for="base-url">API 地址<span>含接口前缀，例如 /v1</span></Label><Input id="base-url" v-model="profile.baseUrl" :disabled="editorDisabled" class="mono-input" placeholder="https://api.example.com/v1" spellcheck="false"/></div>
               <div class="field"><Label for="api-key">上游密钥<span>仅保存到本机 JSON</span></Label><Input id="api-key" v-model="profile.apiKey" :disabled="editorDisabled" class="mono-input api-key" type="text" placeholder="填写上游 API Key；上游免密钥时可留空" autocomplete="off" spellcheck="false"/></div>
               <div class="model-field field"><Label for="target-model">目标模型<span>{{ profile.models.length ? profile.models.length + ' 个远端模型' : '支持手动填写' }}</span></Label><div class="model-row"><div class="model-input-wrap"><Input id="target-model" v-model="profile.model" :disabled="editorDisabled" class="mono-input" placeholder="输入或选择模型"/><Select v-model="profile.model" :disabled="editorDisabled || !modelOptions.length"><SelectTrigger class="model-picker-trigger" aria-label="选择远端模型"><span class="sr-only">远端模型</span></SelectTrigger><SelectContent class="model-menu"><SelectItem v-for="model in modelOptions" :key="model" :value="model">{{ model }}</SelectItem></SelectContent></Select></div><Button variant="outline" :disabled="busy.has('models') || editorDisabled" @click="refreshModels"><LoaderCircle v-if="busy.has('models')" class="spin"/><ArrowDownToLine v-else/>拉取模型</Button></div></div>
+              <ProfileSpeed :profile-id="profile.id" :revision="speedRevision"/>
             </section>
 
-            <section class="surface rules-card"><div class="section-heading"><span class="section-icon"><Settings2/></span><div><h2>请求规则</h2></div></div>
-              <div class="rule-block"><div class="rule-title"><Label for="override-model">覆盖客户端模型</Label><Switch id="override-model" v-model="profile.forceModel" :disabled="editorDisabled"/></div><p>{{ profile.forceModel ? '所有请求统一使用左侧的目标模型。' : '保留客户端模型；未传时使用左侧模型。' }}</p><div class="rule-foot"><span class="rule-state" :class="{ enabled: profile.forceModel }">{{ profile.forceModel ? '已开启覆盖' : '跟随客户端' }}</span><ArrowRight/><code>{{ profile.forceModel ? profile.model : 'client.model' }}</code></div></div>
+            <section class="surface rules-card" aria-label="请求规则">
+              <PanelDivider side="right" label="拖动调整右栏宽度" :width="rightWidth"
+                :min="RIGHT_MIN" :max="rightMax" @resize="panels.rightWidth = $event" @commit="rememberPanels"/>
+              <div class="section-heading">
+                <span class="section-icon"><Settings2/></span><h2>请求规则</h2>
+              </div>
+              <div class="rules-body">
+              <div class="rule-block"><div class="rule-title"><Label for="override-model">覆盖客户端模型</Label><Switch id="override-model" v-model="profile.forceModel" :disabled="editorDisabled"/></div><p>{{ profile.forceModel ? '所有请求统一使用左侧的目标模型。' : '保留客户端模型；未传时使用左侧模型。' }}</p><div class="rule-foot"><span class="rule-state" :class="{ enabled: profile.forceModel }">{{ profile.forceModel ? '已开启覆盖' : '跟随客户端' }}</span><ArrowRight/><code>{{ profile.forceModel ? profile.model : 'client.model' }}</code></div>
+                <div class="rule-title prompt-sync"><Label for="sync-model-prompt">同步模型提示词</Label><Switch id="sync-model-prompt" v-model="profile.syncModelPrompt" :disabled="editorDisabled || !profile.forceModel"/></div>
+              </div>
               <div class="rule-block"><div class="rule-title"><Label for="override-reasoning">覆盖推理强度</Label><Switch id="override-reasoning" v-model="forceReasoning" :disabled="editorDisabled"/></div><p>{{ forceReasoning ? '将请求中的推理强度替换为下方设置。' : '保留客户端请求中的推理强度。' }}</p><Select v-model="reasoningValue" :disabled="!forceReasoning || editorDisabled"><SelectTrigger class="full-width" aria-label="推理强度"><SelectValue/></SelectTrigger><SelectContent><SelectItem v-for="effort in ['none','minimal','low','medium','high','xhigh','max','ultra']" :key="effort" :value="effort">{{ effort }}</SelectItem></SelectContent></Select><span class="field-hint">原样传递，实际支持范围取决于上游模型。</span></div>
-              <div class="header-preset"><div class="header-preset-heading"><ShieldCheck/><strong>请求头替换</strong><Button variant="ghost" size="sm" @click="headersOpen = true">查看对照<ChevronRight/></Button></div><dl class="header-preset-values"><div v-for="header in headerPreset" :key="header.name"><dt>{{ header.name }}</dt><dd :title="header.value">{{ header.value }}</dd></div></dl></div>
+              <div class="header-preset"><div class="header-preset-heading"><ShieldCheck/><strong>请求头</strong><Button variant="ghost" size="sm" @click="headersOpen = true">查看对照<ChevronRight/></Button></div><dl class="header-preset-values"><div v-for="header in headerPreview" :key="header.name"><dt>{{ header.name }}</dt><dd :title="header.value">{{ header.value }}</dd></div></dl></div>
+              </div>
             </section>
 
             <section class="surface network-card"><div class="network-item"><Label>连接方式</Label><Select v-model="connectionMode" :disabled="editorDisabled"><SelectTrigger class="full-width" aria-label="连接方式"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="direct">直接连接</SelectItem><SelectItem value="proxy">HTTP 代理</SelectItem></SelectContent></Select></div><div class="network-item port-field"><Label for="listen-port">监听端口</Label><Input id="listen-port" :model-value="settings.port" type="number" min="1024" max="65535" :disabled="editorDisabled" @update:model-value="changePort"/></div><div class="network-item access-field"><Label for="lan-access">允许所有 IP 访问</Label><div class="access-toggle"><Switch id="lan-access" v-model="settings.lan" :disabled="editorDisabled"/><span>{{ settings.lan ? '0.0.0.0' : '仅本机' }}</span></div></div><div class="network-item ip-field"><Label>出口 IP<span v-if="ipMode">{{ ipMode }}</span></Label><div class="ip-value"><span :class="{ muted: !ip }">{{ busy.has('ip') ? '正在查询…' : ip || '尚未查询' }}</span><Button variant="ghost" size="sm" :disabled="busy.has('ip') || editorDisabled" @click="refreshIp"><LoaderCircle v-if="busy.has('ip')" class="spin"/><Globe v-else/>查询</Button></div></div><div v-if="connectionMode === 'proxy'" class="proxy-address-field field"><Label for="outbound-proxy">HTTP 代理地址</Label><Input id="outbound-proxy" v-model="profile.proxyUrl" class="mono-input" placeholder="http://127.0.0.1:7890" :disabled="editorDisabled"/></div><div class="startup-options"><div class="rule-title"><Label for="launch-on-login">开机启动</Label><Switch id="launch-on-login" v-model="launchOnLogin" :disabled="editorDisabled"/></div><div class="rule-title"><Label for="auto-start-proxy">启动软件时开启代理</Label><Switch id="auto-start-proxy" v-model="autoStartProxy" :disabled="editorDisabled"/></div></div></section>
@@ -351,15 +534,15 @@ onBeforeUnmount(() => unlisten?.())
       </main>
     </div>
 
-    <Transition name="notification"><div v-if="notice" class="notification" :class="{ error: notice.error }" role="status"><Info v-if="notice.error"/><Check v-else/><span>{{ notice.message }}</span><button aria-label="关闭提示" @click="notice = null"><X/></button></div></Transition>
+    <Transition name="notification"><div v-if="notice" class="notification" :class="{ error: notice.error }" role="status"><Info v-if="notice.error"/><Check v-else/><span>{{ notice.message }}</span><button aria-label="关闭提示" @click="dismissNotice"><X/></button></div></Transition>
 
-    <Dialog v-model:open="testOpen"><DialogContent class="test-dialog"><DialogHeader><DialogTitle class="dialog-heading"><span class="dialog-icon"><MessageSquareText/></span>流式测试<span class="dialog-heading-note">真实请求</span></DialogTitle><DialogDescription>查看实际回答、请求改写和原始响应。</DialogDescription></DialogHeader><div class="test-prompt"><Label for="test-question">测试问题</Label><Textarea id="test-question" v-model="test.prompt" :disabled="test.state === 'running'" rows="2"/></div><div class="test-status" :class="test.state"><span><LoaderCircle v-if="test.state === 'running'" class="spin"/><CheckCheck v-else-if="test.state === 'done'"/><Info v-else/>{{ test.state === 'running' ? '请求已发出，等待并持续接收上游数据…' : test.state === 'done' ? '已收到正文和完整的流式结束标记' : test.error || '准备测试' }}</span><small v-if="test.metrics">首字 {{ test.metrics.firstMs }} ms · 共 {{ (test.metrics.elapsedMs / 1000).toFixed(1) }} s</small></div><Tabs v-model="testTab" class="test-tabs"><TabsList><TabsTrigger value="answer">回答内容</TabsTrigger><TabsTrigger value="request">请求改写</TabsTrigger><TabsTrigger value="raw">原始响应</TabsTrigger></TabsList><TabsContent value="answer"><div class="test-output answer-output"><div v-if="!test.answer && test.state === 'running'" class="waiting-answer"><span/><span/><span/></div><template v-else>{{ test.answer || test.error || '还没有回答内容。' }}</template><span v-if="test.answer && test.state === 'running'" class="stream-cursor"/></div></TabsContent><TabsContent value="request"><pre class="test-output">{{ test.request || '请求准备好后会在这里展示。' }}</pre></TabsContent><TabsContent value="raw"><pre class="test-output">{{ test.raw || '上游返回后会在这里展示 HTTP 状态、响应头和原始正文。' }}</pre></TabsContent></Tabs><DialogFooter class="test-footer"><span v-if="test.metrics">{{ test.metrics.chars }} 字符</span><Button variant="outline" @click="copy(testTab === 'raw' ? test.raw : testTab === 'request' ? test.request : test.answer, 'test')"><Copy/>复制内容</Button><Button :disabled="test.state === 'running'" @click="startTest"><RefreshCw/>再次测试</Button></DialogFooter></DialogContent></Dialog>
+    <Dialog v-model:open="testOpen"><DialogContent class="test-dialog"><DialogHeader><DialogTitle class="dialog-heading"><span class="dialog-icon"><MessageSquareText/></span>流式测试<span class="dialog-heading-note">真实请求</span></DialogTitle><DialogDescription class="probe-target">测试中转：{{ test.profileName }} · 模型：{{ test.model }}</DialogDescription></DialogHeader><div class="test-prompt"><Label for="test-question">测试问题</Label><Textarea id="test-question" v-model="test.prompt" :disabled="test.state === 'running'" rows="2"/></div><div class="test-status" :class="test.state"><span><LoaderCircle v-if="test.state === 'running'" class="spin"/><CheckCheck v-else-if="test.state === 'done'"/><Info v-else/>{{ test.state === 'running' ? '请求已发出，等待并持续接收上游数据…' : test.state === 'done' ? '已收到正文和完整的流式结束标记' : test.error || '准备测试' }}</span><small v-if="test.metrics">首字 {{ test.metrics.firstMs }} ms · {{ testCharsPerSecond }} 字符/秒 · 共 {{ (test.metrics.elapsedMs / 1000).toFixed(1) }} s</small></div><Tabs v-model="testTab" class="test-tabs"><TabsList><TabsTrigger value="answer">回答内容</TabsTrigger><TabsTrigger value="request">请求改写</TabsTrigger><TabsTrigger value="raw">原始响应</TabsTrigger></TabsList><TabsContent value="answer"><div class="test-output answer-output"><div v-if="!test.answer && test.state === 'running'" class="waiting-answer"><span/><span/><span/></div><template v-else>{{ test.answer || test.error || '还没有回答内容。' }}</template><span v-if="test.answer && test.state === 'running'" class="stream-cursor"/></div></TabsContent><TabsContent value="request"><pre class="test-output">{{ test.request || '请求准备好后会在这里展示。' }}</pre></TabsContent><TabsContent value="raw"><pre class="test-output">{{ test.raw || '上游返回后会在这里展示 HTTP 状态、响应头和原始正文。' }}</pre></TabsContent></Tabs><DialogFooter class="test-footer"><span v-if="test.metrics">{{ test.metrics.chars }} 字符</span><Button variant="outline" @click="copy(testTab === 'raw' ? test.raw : testTab === 'request' ? test.request : test.answer, 'test')"><Copy/>复制内容</Button><Button :disabled="test.state === 'running'" @click="startTest"><RefreshCw/>再次测试</Button></DialogFooter></DialogContent></Dialog>
 
-    <Dialog v-model:open="headersOpen"><DialogContent class="headers-dialog"><DialogHeader><DialogTitle>请求头替换</DialogTitle><DialogDescription>向上游发送 Codex Desktop 的客户端标识；响应编码设为不压缩。</DialogDescription></DialogHeader><div class="header-context"><span>{{ profile?.name }}</span><code v-if="recentRequest">最近请求 {{ recentRequest.path }}</code><span v-else>尚无当前中转的请求记录</span></div><div class="header-table-scroll"><table class="header-table"><thead><tr><th>字段</th><th>客户端原始值</th><th>发送到上游</th></tr></thead><tbody><tr v-for="header in headerPreset" :key="header.name"><td><code>{{ header.name }}</code></td><td><code>{{ recentRequest ? recentRequest.headers.find(item => item.name === header.name)?.before ?? '未发送' : '暂无请求' }}</code></td><td><code>{{ header.value }}</code></td></tr></tbody></table></div><div class="authorization-rule"><code>Authorization</code><span>{{ profile?.apiKey ? '使用当前中转密钥（Bearer）' : '未配置上游密钥，不发送' }}</span></div><p class="header-auth-note">客户端密钥与 Cookie 会移除，上游密钥不写入日志。</p><DialogFooter><Button variant="outline" @click="headersOpen = false">关闭</Button></DialogFooter></DialogContent></Dialog>
+    <Dialog v-model:open="headersOpen"><DialogContent class="headers-dialog"><DialogHeader><DialogTitle>请求头对照</DialogTitle><DialogDescription>Codex 请求保留原始标识；其他客户端使用默认桌面标识。</DialogDescription></DialogHeader><div class="header-context"><span>{{ profile?.name }}</span><code v-if="recentRequest">最近请求 {{ recentRequest.path }}</code><span v-else>尚无当前中转的请求记录</span></div><div class="header-table-scroll"><table class="header-table"><thead><tr><th>字段</th><th>客户端原始值</th><th>{{ recentRequest ? '实际发送到上游' : '兼容默认值' }}</th></tr></thead><tbody><tr v-for="header in headerRows" :key="header.name"><td><code>{{ header.name }}</code></td><td><code>{{ recentRequest ? header.before ?? '未发送' : '暂无请求' }}</code></td><td><code>{{ header.after ?? '未发送' }}</code></td></tr></tbody></table></div><div class="authorization-rule"><code>Authorization</code><span>{{ profile?.apiKey ? '使用当前中转密钥（Bearer）' : '未配置上游密钥，不发送' }}</span></div><p class="header-auth-note">客户端密钥与 Cookie 会移除，上游密钥不写入日志。</p><DialogFooter><Button variant="outline" @click="headersOpen = false">关闭</Button></DialogFooter></DialogContent></Dialog>
 
     <Dialog v-model:open="deleteOpen"><DialogContent><DialogHeader><DialogTitle>删除这份中转配置？</DialogTitle><DialogDescription>将移除「{{ profile?.name }}」，点击保存或应用后写入配置文件。</DialogDescription></DialogHeader><DialogFooter><Button variant="outline" @click="deleteOpen = false">取消</Button><Button variant="destructive" @click="deleteProfile">删除配置</Button></DialogFooter></DialogContent></Dialog>
 
-    <Dialog :open="!!detail" @update:open="value => { if (!value) detail = null }"><DialogContent class="rewrite-dialog"><DialogHeader><DialogTitle>请求改写详情</DialogTitle><DialogDescription>{{ detail?.time }} · {{ detail?.message }}</DialogDescription></DialogHeader><pre class="rewrite-content">{{ JSON.stringify(detail?.detail, null, 2) }}</pre><DialogFooter><Button variant="outline" @click="copy(JSON.stringify(detail?.detail, null, 2),'detail')"><Copy/>复制详情</Button></DialogFooter></DialogContent></Dialog>
+    <Dialog :open="!!detail" @update:open="value => { if (!value) detail = null }"><DialogContent class="rewrite-dialog"><DialogHeader><DialogTitle>请求改写详情</DialogTitle><DialogDescription>{{ detail?.time }} · {{ detail?.message }}<template v-if="detail?.detail?.promptSync"> · 提示词：{{ detail.detail.promptSync }}</template></DialogDescription></DialogHeader><pre class="rewrite-content">{{ JSON.stringify(detail?.detail, null, 2) }}</pre><DialogFooter><Button variant="outline" @click="copy(JSON.stringify(detail?.detail, null, 2),'detail')"><Copy/>复制详情</Button></DialogFooter></DialogContent></Dialog>
 
     <Dialog v-model:open="aboutOpen">
       <DialogContent class="about-dialog">

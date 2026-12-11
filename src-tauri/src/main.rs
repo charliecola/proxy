@@ -5,6 +5,10 @@ mod convert;
 mod engine;
 #[cfg(windows)]
 mod port;
+mod probe_template;
+mod prompt_updates;
+mod prompts;
+mod speed;
 mod update;
 
 use config::Settings;
@@ -66,6 +70,11 @@ fn persist_settings(
 }
 
 #[tauri::command]
+fn validate_profile(profile: config::Profile) -> Result<(), String> {
+    profile.validate()
+}
+
+#[tauri::command]
 fn save_settings(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
@@ -114,10 +123,19 @@ async fn fetch_ip(
 #[tauri::command]
 async fn probe_stream(
     state: tauri::State<'_, AppState>,
+    profile: config::Profile,
     id: String,
     prompt: String,
 ) -> Result<Value, String> {
-    state.engine.probe(id, prompt).await
+    state.engine.probe(profile, id, prompt).await
+}
+
+#[tauri::command]
+fn profile_speed(
+    state: tauri::State<'_, AppState>,
+    profile_id: String,
+) -> Option<speed::SpeedSnapshot> {
+    state.engine.profile_speed(&profile_id)
 }
 
 #[tauri::command]
@@ -197,6 +215,8 @@ fn main() {
                 let _ = handle.emit("proxy:event", event);
             }));
             engine.log("info", "Rust 代理核心已就绪。", None);
+            let catalog_engine = engine.clone();
+            tauri::async_runtime::spawn(async move { catalog_engine.refresh_prompts().await });
             if settings.launch_on_login {
                 if let Err(error) = set_launch_on_login(app.handle(), true) {
                     engine.log("error", &error, None);
@@ -253,12 +273,14 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            validate_profile,
             save_settings,
             apply_settings,
             stop_proxy,
             fetch_models,
             fetch_ip,
             probe_stream,
+            profile_speed,
             clear_logs,
             save_theme,
             check_update,
@@ -272,6 +294,8 @@ async fn headless() {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let engine = Engine::new();
     engine.set_sink(Arc::new(|event| println!("{}", json!({"event":event}))));
+    let catalog_engine = engine.clone();
+    tokio::spawn(async move { catalog_engine.refresh_prompts().await });
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     println!(
         "{}",
@@ -295,14 +319,21 @@ async fn headless() {
                 engine.clear_logs();
                 Ok(json!(engine.logs()))
             }
-            "probe" => {
-                engine
-                    .probe(
-                        id.to_string(),
-                        message["prompt"].as_str().unwrap_or("").into(),
-                    )
-                    .await
-            }
+            "speed" => Ok(json!(
+                engine.profile_speed(message["profileId"].as_str().unwrap_or(""))
+            )),
+            "probe" => match serde_json::from_value(message["profile"].clone()) {
+                Ok(profile) => {
+                    engine
+                        .probe(
+                            profile,
+                            id.to_string(),
+                            message["prompt"].as_str().unwrap_or("").into(),
+                        )
+                        .await
+                }
+                Err(error) => Err(error.to_string()),
+            },
             "models" => match serde_json::from_value(message["profile"].clone()) {
                 Ok(profile) => engine.models(&profile).await.map(|value| json!(value)),
                 Err(error) => Err(error.to_string()),

@@ -83,5 +83,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME release-output/Proxy.exe release-output/Proxy.exe.sha256 --repo $env:GITHUB_REPOSITORY --title "代理 $env:GITHUB_REF_NAME" --notes "新增开机启动和启动软件时自动开启代理两个独立开关，保存后生效；重复打开时唤起已有窗口；修复更新重复点击问题，新增下载进度、文件校验和安装状态。Windows x64 单文件版本，更新保留本地 JSON 配置。" --verify-tag --latest
+          gh release create $env:GITHUB_REF_NAME release-output/Proxy.exe release-output/Proxy.exe.sha256 --repo $env:GITHUB_REPOSITORY --title "代理 $env:GITHUB_REF_NAME" --notes "新增 Codex 模型提示词同步与自动更新、内置 Codex 模板流式测试、按请求统计的响应速度、可拖动中转面板、复制中转配置、开机启动和启动时自动开启代理。优化请求头对照和日志提示，并移除无用的请求记录失败提示。Windows x64 单文件版本，更新保留本地 JSON 配置。" --verify-tag --latest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
